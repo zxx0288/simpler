@@ -24,6 +24,8 @@
 
 #include <gtest/gtest.h>
 #include "host/host_dependency_capture_scope.h"
+#include "aicpu/hbg_execution_image.h"
+#include "host_build_graph/shared_memory.h"
 
 #include <algorithm>
 #include <array>
@@ -48,6 +50,7 @@
 #include "host_build_graph/host/graph_host_state.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "host_build_graph/host/host_tensor_access.h"
+#include "utils/program_launch_inputs.h"
 #include "host/raii_scope_guard.h"
 #include "host_build_graph/runtime_status.h"
 #include "runtime.h"
@@ -2501,6 +2504,22 @@ TEST_F(HbgBindLedgerTest, RejectsUnsupportedTransferBeforeReadingEarlierArgument
     }
 }
 
+TEST_F(HbgBindLedgerTest, RejectsNonemptyNullHostInputBeforeSnapshot) {
+    auto ops = fake_ops();
+    ops.launch_owns_execution_image = true;
+    api_ = HostApi(&fake_, 0, 0, 1, &ops);
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    const uint32_t shape[] = {1};
+    ChipStorageTaskArgs args;
+    args.add_tensor(make_tensor_external(nullptr, shape, 1, DataType::UINT8));
+    const ArgDirection signature[] = {ArgDirection::IN};
+    EXPECT_EQ(bind(runtime, args, signature, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(fake_.copy_count, 0);
+    EXPECT_EQ(fake_.device_malloc_count, 0);
+}
+
 TEST_F(HbgBindLedgerTest, RejectsUnsupportedHostLayoutBeforeReadingEarlierArguments) {
     Runtime runtime;
     init_runtime(runtime);
@@ -2888,6 +2907,232 @@ TEST_F(HbgBindLedgerTest, ABackendWithoutPlanRetentionCannotRetryAnExecutedCallb
     EXPECT_EQ(bind(runtime, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     EXPECT_EQ(fake_.orchestration_count, 1u);
     EXPECT_EQ(fake_.prepare_plan, nullptr);
+}
+
+struct alignas(kAlign) FakeRtsInput {
+    std::array<std::byte, 3 * kAlign> bytes{};
+};
+
+struct RtsInputDelivery {
+    std::vector<std::weak_ptr<FakeRtsInput>> owners;
+    size_t calls{0};
+    bool fail_second{false};
+    bool misalign_second{false};
+};
+
+HostApiOps launch_input_ops() {
+    HostApiOps ops = fake_ops();
+    ops.launch_owns_execution_image = true;
+    ops.deliver_launch_inputs = [](void *ctx, uint32_t, HostLaunchInput *inputs, size_t count,
+                                   std::vector<std::shared_ptr<const void>> *owners) -> int {
+        auto &delivery = *static_cast<RtsInputDelivery *>(ctx);
+        ++delivery.calls;
+        auto packet = std::make_shared<FakeRtsInput>();
+        owners->push_back(packet);
+        delivery.owners.push_back(packet);
+        size_t offset = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (delivery.fail_second && i == 1) return PTO_RUNTIME_ERR_UNSUPPORTED;
+            if (offset > packet->bytes.size() || inputs[i].bytes > packet->bytes.size() - offset)
+                return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+            inputs[i].device = packet->bytes.data() + offset;
+            std::memcpy(inputs[i].device, inputs[i].source, inputs[i].bytes);
+            if (delivery.misalign_second && i == 1) inputs[i].device = packet->bytes.data() + offset + 1;
+            offset += RetainedTempBump::align_up(inputs[i].bytes);
+        }
+        return 0;
+    };
+    return ops;
+}
+
+TEST_F(HbgBindLedgerTest, RtsInputSnapshotPrecedesAWritableHostAlias) {
+    RtsInputDelivery delivery;
+    auto ops = launch_input_ops();
+    api_ = HostApi(&delivery, 0, 0, 1, &ops);
+    eps_ = {
+        [](const ChipTaskArgs &args) {
+            const uint32_t index[] = {0};
+            set_tensor_data(g_orch_runtime, args.tensor(1).ref(), 1, index, 0x52);
+        },
+        capture_orch_bind
+    };
+    std::vector<uint8_t> source(64, 0x23);
+    auto host_view = host_tensor(source);
+    host_view.transfer = TensorTransfer::NONE;
+    ChipStorageTaskArgs args;
+    args.add_tensor(host_tensor(source));
+    args.add_tensor(host_view);
+    ArgDirection directions[] = {ArgDirection::IN, ArgDirection::INOUT};
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    ASSERT_EQ(bind(runtime, args, directions, 2), 0);
+    ASSERT_EQ(source.front(), 0x52);
+    ASSERT_EQ(fake_.copy_count, 0);
+    ASSERT_EQ(delivery.owners.size(), 1u);
+    auto input = delivery.owners[0].lock();
+    ASSERT_TRUE(input);
+    EXPECT_EQ(input->bytes.front(), std::byte{0x23});
+}
+
+TEST_F(HbgBindLedgerTest, OversizedContiguousTensorStaysOnTheNormalH2dPath) {
+    RtsInputDelivery delivery;
+    auto ops = launch_input_ops();
+    api_ = HostApi(&delivery, 0, 0, 1, &ops);
+    ChipTensor input{};
+    const uint32_t shape[] = {65536, 65536};
+    input.init_external(
+        reinterpret_cast<void *>(4096), UINT64_C(1) << 32, shape, 2, DataType::UINT8, AddressSpace::HOST
+    );
+    ChipStorageTaskArgs args, bound;
+    args.add_tensor(input);
+    const ArgDirection direction = ArgDirection::IN;
+    std::vector<std::shared_ptr<const void>> owners;
+    ASSERT_EQ(bind_program_launch_inputs(api_, args, &direction, 1, bound, owners), 0);
+    EXPECT_TRUE(delivery.owners.empty());
+    EXPECT_TRUE(owners.empty());
+    EXPECT_EQ(bound.tensor(0).transfer, TensorTransfer::H2D);
+    EXPECT_EQ(packed_temp_bytes(&bound), UINT64_C(1) << 32);
+    args.tensor(0).buffer.addr = 0;
+    EXPECT_EQ(bind_program_launch_inputs(api_, args, &direction, 1, bound, owners), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(delivery.calls, 0u);
+}
+
+TEST_F(HbgBindLedgerTest, DeliveryFailureReleasesEarlierInputsAndNeverInvokesTheCallback) {
+    RtsInputDelivery delivery;
+    delivery.fail_second = true;
+    auto ops = launch_input_ops();
+    api_ = HostApi(&delivery, 0, 0, 1, &ops);
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    eps_ = {recording_orch_entry, capture_orch_bind};
+    std::vector<uint8_t> first(4, 1), second(8, 2);
+    ChipStorageTaskArgs args;
+    args.add_tensor(host_tensor(first));
+    args.add_tensor(host_tensor(second));
+    const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN};
+    EXPECT_EQ(bind(runtime, args, sig, 2), PTO_RUNTIME_ERR_UNSUPPORTED);
+    ASSERT_EQ(delivery.owners.size(), 1u);
+    EXPECT_TRUE(delivery.owners[0].expired());
+    EXPECT_EQ(fake_.orchestration_count, 0u);
+    EXPECT_EQ(fake_.copy_count, 0);
+}
+
+TEST_F(HbgBindLedgerTest, InvalidSecondAddressRejectsTheWholeInputPacket) {
+    RtsInputDelivery delivery;
+    delivery.misalign_second = true;
+    auto ops = launch_input_ops();
+    api_ = HostApi(&delivery, 0, 0, 1, &ops);
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    eps_ = {recording_orch_entry, capture_orch_bind};
+    std::vector<uint8_t> source(8, 0x55);
+    ChipStorageTaskArgs args;
+    args.add_tensor(host_tensor(source));
+    args.add_tensor(host_tensor(source));
+    const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN};
+    EXPECT_EQ(bind(runtime, args, sig, 2), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(delivery.calls, 1u);
+    ASSERT_EQ(delivery.owners.size(), 1u);
+    EXPECT_TRUE(delivery.owners[0].expired());
+    EXPECT_EQ(fake_.orchestration_count, 0u);
+}
+
+// The callback may expose ordinary device addresses through untyped scalars. A
+// parked bind must preserve its input snapshot and those exact addresses even
+// when the caller reuses its buffers before the resource becomes available.
+TEST_F(HbgBindLedgerTest, RtsInputAddressSurvivesParkAndRetainedPublicationWithOpaqueScalars) {
+    RtsInputDelivery delivery;
+    auto ops = launch_input_ops();
+    api_ = HostApi(&delivery, 0, 0, 1, &ops);
+    eps_ = {
+        [](const ChipTaskArgs &args) {
+            ++g_fake->orchestration_count;
+            CoreTaskArgs task;
+            task.add_input(args.tensor(0).ref());
+            const uint32_t shape[] = {5};
+            auto second_view = simpler::hbg::make_tensor_external(
+                reinterpret_cast<void *>(args.tensor(1).ref().buffer.addr + 3), shape, 1, DataType::UINT8
+            );
+            task.add_input(second_view);
+            task.add_scalar(args.tensor(0).ref().buffer.addr + 17);
+            // A scalar that happens to look like an address stays a scalar.
+            task.add_scalar(UINT64_C(0x3fffffff00000019));
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            EXPECT_TRUE(g_orch_runtime->orchestrator->submit_task(kernels, task).task_id().is_valid());
+        },
+        capture_orch_bind
+    };
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
+    const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
+    const uint64_t entries[] = {0x1000};
+    const auto initialize = [&](Runtime &runtime) {
+        init_runtime(runtime);
+        runtime.set_callable_tables(
+            objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1
+        );
+    };
+    std::vector<uint8_t> first(1045, 0xb3);
+    std::vector<uint8_t> second(39, 0x32);
+    std::vector<uint8_t> out(8, 0);
+    ChipStorageTaskArgs args;
+    args.add_tensor(host_tensor(first));
+    args.add_tensor(host_tensor(second));
+    args.add_tensor(host_tensor(out));
+    const ArgDirection directions[] = {ArgDirection::IN, ArgDirection::IN, ArgDirection::OUT};
+    fake_.arena_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+    fake_.retain_plan = true;
+    {
+        Runtime attempt;
+        initialize(attempt);
+        ASSERT_EQ(bind(attempt, args, directions, 3), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    }
+    ASSERT_NE(fake_.prepare_plan, nullptr);
+    std::fill(first.begin(), first.end(), 0xff);
+    std::fill(second.begin(), second.end(), 0xff);
+    fake_.arena_status = 0;
+    Runtime runtime;
+    initialize(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    ASSERT_EQ(bind(runtime, args, directions, 3), 0);
+    ASSERT_EQ(g_fake->orchestration_count, 1);
+    ASSERT_EQ(fake_.copy_count, 0);
+    ASSERT_EQ(runtime.tensor_leases().size(), 1u);
+    EXPECT_EQ(runtime.tensor_leases().front().host_ptr, out.data());
+    const auto &image = runtime.pending_publication();
+    ASSERT_EQ(delivery.calls, 1u);
+    ASSERT_EQ(delivery.owners.size(), 1u);
+    auto packet = delivery.owners[0].lock();
+    ASSERT_TRUE(packet);
+    const size_t second_offset = RetainedTempBump::align_up(first.size());
+    const auto *payload = static_cast<const std::byte *>(image.source);
+    auto *sm = static_cast<SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
+    const uint64_t sm_offset = reinterpret_cast<uintptr_t>(sm) - reinterpret_cast<uintptr_t>(image.device_target);
+    const auto *image_sm = reinterpret_cast<const SharedMemoryHeader *>(payload + sm_offset);
+    const auto *storage = reinterpret_cast<const ChipTaskStorage *>(
+        reinterpret_cast<const char *>(image_sm) + sm_layout::segment_offsets(1).storage
+    );
+    const auto &task = storage[0].payload;
+    ASSERT_EQ(task.tensor_count, 2);
+    ASSERT_EQ(task.scalar_count, 2);
+    EXPECT_EQ(task.tensor_data()[0].buffer.addr, reinterpret_cast<uintptr_t>(packet->bytes.data()));
+    EXPECT_EQ(task.tensor_data()[1].buffer.addr, reinterpret_cast<uintptr_t>(packet->bytes.data() + second_offset + 3));
+    EXPECT_EQ(task.scalar_data()[0], reinterpret_cast<uintptr_t>(packet->bytes.data()) + 17);
+    EXPECT_EQ(task.scalar_data()[1], UINT64_C(0x3fffffff00000019));
+    EXPECT_EQ(packet->bytes[first.size() - 1], std::byte{0xb3});
+    EXPECT_EQ(packet->bytes[second_offset + second.size() - 1], std::byte{0x32});
+    packet.reset();
+    runtime.retain_prepared_publication(runtime.take_pending_publication());
+    auto replay = runtime.prepared_shared_resources();
+    runtime.clear_prepared_publication();
+    EXPECT_FALSE(delivery.owners[0].expired());
+    replay.clear();
+    EXPECT_TRUE(delivery.owners[0].expired());
+    fake_.prepare_plan.reset();
 }
 
 TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDeviceCopies) {

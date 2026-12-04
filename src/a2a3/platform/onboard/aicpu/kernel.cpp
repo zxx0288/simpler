@@ -165,7 +165,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return restore_hbg_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
         runtime_view.execution_image_bytes(),
-        rejected_payload ? -1 : 0
+        rejected_payload ? -1 : 0,
+        aicpu_wait_for_packet_readers
     };
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,

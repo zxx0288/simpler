@@ -112,9 +112,17 @@ allocator; the grow/slice logic lives in `RetainedTempBump`
 `packed_temp_bytes` (`src/common/utils/temp_buffer_plan.h`). Both are one copy
 shared by `host_build_graph` and both architectures.
 
-On each trb bind, argument copy-in:
+On board, binding a nonempty read-only `IN` tensor with `HOST/H2D`
+snapshots its bytes into an RTS launch argument. A captured task publishes
+the address of those bytes. The runtime binds that address before orchestration
+and holds the model through device execution, so raw pointers and tensor views
+address the same storage. Inputs share a packet while its 32-bit length permits. A single tensor larger
+than the 32-bit RTS packet capacity (including its 1024-byte prefix) uses
+contiguous staging and the ordinary H2D transfer.
 
-- packs the run's non-child, non-empty tensors to a required size, aligning
+For the tensors that use staging, argument copy-in:
+
+- packs the run's remaining non-child, non-empty tensors to a required size, aligning
   each slice up to 1024 bytes. Kernels require 1024-aligned device pointers and
   `RetainedTempBump` is what makes every slice one: it does not assume the
   backend returns an aligned allocation, because the sim backend's

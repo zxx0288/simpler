@@ -10,6 +10,7 @@
  */
 // CPU-only transport. Production runner, allocator, ledger, maker and C API own the policy.
 #include "transport.h"
+#include "common/aicore_runtime_packet.h"
 #include "ascend_hal.h"
 #include "runtime/rt.h"
 #include "acl/acl.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -32,9 +34,32 @@ Control &control() {
 namespace {
 std::unordered_map<void *, size_t> allocations;
 std::unordered_set<void *> streams;
+
+// Model parameters outlive execution of the recorded task until model destruction.
+struct InputModel {
+    std::unique_ptr<std::byte, decltype(&std::free)> packet{nullptr, &std::free};
+    void *mailbox{nullptr};
+    const void *payload() const { return packet.get() + kLaunchInputDataOffset; }
+};
+std::unordered_map<aclrtStream, std::unique_ptr<InputModel>> captures;
+std::unordered_map<aclmdlRI, std::unique_ptr<InputModel>> models;
+std::unordered_set<aclrtStream> input_streams;
+bool is_input_mailbox(const void *address) {
+    for (const auto &entry : models)
+        if (entry.second->mailbox == address) return true;
+    return false;
+}
 }  // namespace
 namespace native_admission_transport {
+bool input_model_owns(const void *address) {
+    for (const auto &entry : models)
+        if (entry.second->packet && entry.second->payload() == address) return true;
+    return false;
+}
 void release_provider_state() {
+    captures.clear();
+    models.clear();
+    input_streams.clear();
     for (auto &entry : allocations)
         std::free(entry.first);
     allocations.clear();
@@ -113,7 +138,10 @@ int rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes,
     return rtMemcpy(dst, capacity, src, bytes, kind);
 }
 int rtMemcpy(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind) {
-    if (kind == RT_MEMCPY_DEVICE_TO_HOST) {
+    if (kind == RT_MEMCPY_DEVICE_TO_HOST && is_input_mailbox(src)) {
+        if (bytes != sizeof(uint64_t)) return -2;
+        ++native_admission_transport::control().input_mailbox_downloads;
+    } else if (kind == RT_MEMCPY_DEVICE_TO_HOST) {
         ++native_admission_transport::control().d2h_calls;
         native_admission_transport::control().downloads.push_back(src);
         native_admission_transport::control().d2h_bytes += bytes;
@@ -145,6 +173,8 @@ int rtStreamDestroy(rtStream_t p) {
         ++native_admission_transport::control().calls_after_retire;
         return -4244;
     }
+    captures.erase(p);
+    input_streams.erase(p);
     streams.erase(p);
     std::free(p);
     return 0;
@@ -152,6 +182,10 @@ int rtStreamDestroy(rtStream_t p) {
 int rtStreamQuery(rtStream_t) { return 0; }
 int rtStreamSynchronize(rtStream_t stream) {
     auto &control = native_admission_transport::control();
+    if (input_streams.count(stream) != 0) {
+        ++control.input_model_sync_calls;
+        return control.input_model_sync_rc;
+    }
     control.observed_streams.push_back(stream);
     if (control.stream_sync_hook) control.stream_sync_hook();
     return control.stream_sync_rc;
@@ -165,8 +199,54 @@ int rtUnregisterAllKernel(void *p) {
     std::free(p);
     return 0;
 }
-int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t, rtTaskCfgInfo_t *) {
-    return -1;
+int rtKernelLaunchWithHandleV2(
+    void *binary, uint64_t, uint32_t blocks, rtArgsEx_t *args, void *, rtStream_t stream, rtTaskCfgInfo_t *
+) {
+    auto capture = captures.find(stream);
+    if (capture == captures.end() || !binary || blocks != 1 || !args || !args->args ||
+        args->argsSize <= kLaunchInputDataOffset)
+        return -1;
+    auto &model = *capture->second;
+    AicoreLaunchArgs header{};
+    std::memcpy(&header, args->args, sizeof(header));
+    model.mailbox = reinterpret_cast<void *>(header.chip_swimlane_aicore_rotation_table);
+    if (header.runtime_args != kPublishLaunchInput || !allocations.count(model.mailbox) || model.packet) return -1;
+    void *base = nullptr;
+    if (posix_memalign(&base, kLaunchInputDataOffset, args->argsSize) != 0) return -12;
+    model.packet.reset(static_cast<std::byte *>(base));
+    std::memcpy(base, args->args, args->argsSize);
+    return 0;
+}
+int aclmdlRICaptureBegin(aclrtStream stream, aclmdlRICaptureMode mode) {
+    if (!streams.count(stream) || mode != ACL_MODEL_RI_CAPTURE_MODE_RELAXED || captures.count(stream)) return -1;
+    captures.emplace(stream, std::make_unique<InputModel>());
+    input_streams.insert(stream);
+    return 0;
+}
+int aclmdlRICaptureEnd(aclrtStream stream, aclmdlRI *out) {
+    auto capture = captures.find(stream);
+    if (capture == captures.end() || !out) return -1;
+    *out = capture->second.get();
+    models.emplace(*out, std::move(capture->second));
+    captures.erase(capture);
+    return 0;
+}
+int aclmdlRIExecuteAsync(aclmdlRI handle, aclrtStream stream) {
+    auto &c = native_admission_transport::control();
+    if (c.input_model_execute_rc) return c.input_model_execute_rc;
+    auto model = models.find(handle);
+    if (model == models.end() || !input_streams.count(stream) || !model->second->packet) return -1;
+    auto &input = *model->second;
+    const auto address = reinterpret_cast<uint64_t>(input.payload());
+    std::memcpy(input.mailbox, &address, sizeof(address));
+    c.published_input_addresses.push_back(input.payload());
+    return 0;
+}
+int aclmdlRIDestroy(aclmdlRI handle) {
+    auto &c = native_admission_transport::control();
+    ++c.input_model_destroy_attempts;
+    if (c.input_model_destroy_rc) return c.input_model_destroy_rc;
+    return models.erase(handle) == 1 ? 0 : -1;
 }
 const char *aclGetRecentErrMsg() { return "native admission CPU transport"; }
 int aclFinalize() { return 0; }
@@ -193,9 +273,10 @@ int aclrtDestroyEvent(aclrtEvent p) {
 }
 int aclrtRecordEvent(aclrtEvent, aclrtStream) { return 0; }
 int aclrtResetEvent(aclrtEvent, aclrtStream) { return 0; }
-int aclrtQueryEventStatus(aclrtEvent, aclrtEventRecordedStatus *out) {
-    *out = native_admission_transport::control().events_complete ? ACL_EVENT_RECORDED_STATUS_COMPLETE :
-                                                                   ACL_EVENT_RECORDED_STATUS_NOT_READY;
+int aclrtQueryEventStatus(aclrtEvent event, aclrtEventRecordedStatus *out) {
+    const auto &c = native_admission_transport::control();
+    *out = c.events_complete && event != c.pending_event ? ACL_EVENT_RECORDED_STATUS_COMPLETE :
+                                                           ACL_EVENT_RECORDED_STATUS_NOT_READY;
     return 0;
 }
 int aclrtSynchronizeEventWithTimeout(aclrtEvent, int32_t) {
@@ -241,7 +322,13 @@ int aclmdlRICaptureThreadExchangeMode(aclmdlRICaptureMode *mode) {
     std::swap(current, *mode);
     return 0;
 }
-int aclmdlRICaptureGetInfo(aclrtStream, aclmdlRICaptureStatus *status, aclmdlRI *model) {
+int aclmdlRICaptureGetInfo(aclrtStream stream, aclmdlRICaptureStatus *status, aclmdlRI *model) {
+    auto capture = captures.find(stream);
+    if (capture != captures.end()) {
+        *status = ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE;
+        *model = capture->second.get();
+        return 0;
+    }
     const auto &c = native_admission_transport::control();
     if (c.capture_info_rc != 0) return c.capture_info_rc;
     if (c.recording_invalidated) {

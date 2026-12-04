@@ -122,6 +122,7 @@ struct PreparedSubmissionStorage {
     void *device_wall{nullptr};
 };
 
+struct HostLaunchInput;
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
 
 /**
@@ -648,6 +649,9 @@ public:
     int acquire_run_image_staging(
         uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out, size_t image_reference_count
     );
+    int deliver_launch_inputs(
+        uint32_t slot, HostLaunchInput *inputs, size_t count, std::vector<std::shared_ptr<const void>> *owners
+    );
     int clear_temporary_buffer();
 
     /**
@@ -712,7 +716,9 @@ public:
      * are device calls. A no-op on an unmanaged context and when the ledger
      * has nothing reclaimable.
      */
-    int reclaim_workspace_obsolete(uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr);
+    int reclaim_workspace_obsolete(
+        uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr, int32_t callable_id = -1
+    );
 
     /**
      * Fill one workspace report. False when this context is not managed.
@@ -3278,6 +3284,23 @@ protected:
     std::vector<std::weak_ptr<const PreparedRunResources>> prepared_resource_owners_;
     bool has_live_prepared_owners_locked() const;
     void note_prepared_waits_consumed(const NativeRunIdentity &identity);
+    // Only the context owner calls RTS cleanup. Readers hold additional shared
+    // references through the existing prepared-resource retirement ledger.
+    struct LaunchInputModel {
+        void *model{};
+        void *stream{};
+        void *mailbox{};
+        bool creation_ended{};
+        bool submitted{};
+        bool reader_retired{};
+    };
+    std::vector<std::shared_ptr<LaunchInputModel>> launch_input_models_;
+    std::mutex launch_input_packet_mutex_;
+    AlignedImageStorage launch_input_packet_;
+    int capture_launch_input_model(
+        HostLaunchInput *inputs, size_t count, size_t used_bytes, std::shared_ptr<const void> &owner
+    );
+    int reclaim_launch_input_models();
     int reclaim_prepared_storage();
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }
 

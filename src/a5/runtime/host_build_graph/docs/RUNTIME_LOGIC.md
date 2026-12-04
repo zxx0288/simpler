@@ -25,6 +25,20 @@
 See the [calendar scheduler](../README.md) for range boundaries, SoC SRAM
 capacity, completion and defer details.
 
+## Program tensor bindings
+
+For a declared read-only `HOST/H2D` input that fits in one RTS argument
+packet, prepare packs the run’s inputs at 1024-byte boundaries. A private RTS
+capture model owns each packet and reports its base, so every input has its
+final device address before Host orchestration. Calendar tensor descriptors, predicate
+bindings and address-valued scalars keep the address recorded by orchestration.
+AICPU prepares Graph argument records and the AICores read the tensor bytes
+directly at that address. The parked plan and the prepared execution retain the
+model across bind retries and device execution. The packet has a 32-bit byte
+count and a 1024-byte prefix. A larger tensor uses a contiguous device buffer
+with a direct H2D copy. `HOST/NONE` control values stay available to the Host
+accessor.
+
 ## Storage
 
 | Storage | Run data |

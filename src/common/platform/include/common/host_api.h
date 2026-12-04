@@ -49,6 +49,12 @@ struct HostMetadataRegion {
     size_t reference_count{0};
 };
 
+struct HostLaunchInput {
+    const void *source;
+    size_t bytes;
+    void *device{};
+};
+
 /**
  * Host API function pointers for device memory operations.
  * Allows a runtime to use pluggable device-memory backends.
@@ -109,6 +115,12 @@ struct HostApiOps {
     int (*acquire_retained_temp)(
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, void **addr_out, size_t *size_out
     );
+    // Publish a read-only tensor at its final device address before Host orchestration.
+    // The preparation retains the RTS argument owner through physical retirement.
+    int (*deliver_launch_inputs)(
+        void *runner_ctx, uint32_t slot, HostLaunchInput *inputs, size_t count,
+        std::vector<std::shared_ptr<const void>> *owners
+    ){nullptr};
     // Runner-owned Graph Definition storage: one device block per pipeline slot
     // holding every Definition object of a run end to end, plus the host block
     // the caller assembles them in before the single H2D that ships them.
@@ -324,6 +336,12 @@ struct HostApiOps {
  */
 struct HostApi {
 public:
+    int deliver_launch_inputs(
+        HostLaunchInput *inputs, size_t count, std::vector<std::shared_ptr<const void>> *owners
+    ) const {
+        if (!ops_->deliver_launch_inputs) return -1;
+        return ops_->deliver_launch_inputs(runner_ctx_, pipeline_slot_, inputs, count, owners);
+    }
     bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
 
     int stage_launch_metadata(const HostMetadataRegion *regions, size_t count) const {

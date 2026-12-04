@@ -310,6 +310,7 @@ TEST_F(NativeAdmissionTest, ReplacingSlotHeapLeaseKeepsFixedAllocation) {
 
 TEST_F(NativeAdmissionTest, CallbackRejectsAnotherContextBeforeChangingItsRunState) {
     Runner outer_runner;
+    outer_runner.use_inout_argument();
     Runner inner_runner;
     inner_runner.use_other_entry();
     Attempt outer(outer_runner, 1, 20);
@@ -356,6 +357,7 @@ TEST_F(NativeAdmissionTest, CallbackRejectsAnotherContextBeforeChangingItsRunSta
 
 TEST_F(NativeAdmissionTest, CallbackRejectsSameContextBeforeConstructingAnotherRun) {
     Runner runner;
+    runner.use_inout_argument();
     Attempt outer(runner, 1, 20);
     Attempt inner(runner, 2, 30);
     const std::vector<uint8_t> untouched(get_runtime_size(), 0);
@@ -406,6 +408,7 @@ TEST_F(NativeAdmissionTest, CallbackExceptionUnwindsOuterOwnershipAndAllowsTheNe
 
 TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingItsIdleBank) {
     Runner runner;
+    runner.use_inout_argument();
     Attempt warmup(runner, 2, 10);
     ASSERT_EQ(warmup.prepare(), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, warmup.storage), 0);
@@ -454,6 +457,7 @@ TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingIt
 
 TEST_F(NativeAdmissionTest, AnotherThreadCanPrepareADifferentContextWhileTheCallbackWaits) {
     Runner outer_runner;
+    outer_runner.use_inout_argument();
     Runner other_runner;
     other_runner.use_other_entry();
     Attempt outer(outer_runner, 1, 20);
@@ -496,11 +500,11 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactl
     EXPECT_FALSE(std::filesystem::exists(diagnostic_path + "/deps.json"));
     std::weak_ptr<void> saved = runner.get_prepare_plan(1);
     ASSERT_FALSE(saved.expired());
-    const auto address = runner.retained_temp_addr(1);
-    ASSERT_NE(address, 0u);
-    const auto *owned = reinterpret_cast<const uint8_t *>(RetainedTempBump::align_up(address));
-    const std::vector<uint8_t> original(owned, owned + candidate.bytes.size());
-    EXPECT_EQ(original, candidate.bytes);
+    EXPECT_EQ(runner.retained_temp_addr(1), 0u);
+    ASSERT_EQ(control().published_input_addresses.size(), 1u);
+    const void *input = control().published_input_addresses.front();
+    ASSERT_TRUE(native_admission_transport::input_model_owns(input));
+    const auto original = candidate.bytes;
     std::fill(candidate.bytes.begin(), candidate.bytes.end(), 0x42);
     runner.retire(0, 10);
     control().ceiling = std::numeric_limits<size_t>::max();
@@ -510,8 +514,10 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactl
     });
     ASSERT_EQ(resumed.get(), 0);
     EXPECT_EQ(callbacks, 1);
-    EXPECT_EQ(runner.retained_temp_addr(1), address);
-    EXPECT_EQ(std::vector<uint8_t>(owned, owned + original.size()), original);
+    EXPECT_EQ(runner.retained_temp_addr(1), 0u);
+    ASSERT_EQ(control().published_input_addresses.size(), 1u);
+    ASSERT_TRUE(native_admission_transport::input_model_owns(input));
+    EXPECT_EQ(std::memcmp(input, original.data(), original.size()), 0);
     EXPECT_TRUE(saved.expired());
     EXPECT_GE(runner.phases(1).total_records(), records_before);
     EXPECT_GE(runner.phases(1).dropped_records(), dropped_before);

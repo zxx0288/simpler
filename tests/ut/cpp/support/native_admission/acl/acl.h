@@ -55,6 +55,10 @@ int aclrtMemset(void *, size_t, int32_t, size_t);
 int aclrtMemsetAsync(void *, size_t, int32_t, size_t, aclrtStream);
 int aclrtSetOpExecuteTimeOutV2(uint64_t, uint64_t *);
 int aclrtStreamGetId(aclrtStream, int32_t *);
+int aclmdlRICaptureBegin(aclrtStream, aclmdlRICaptureMode);
+int aclmdlRICaptureEnd(aclrtStream, aclmdlRI *);
+int aclmdlRIExecuteAsync(aclmdlRI, aclrtStream);
+int aclmdlRIDestroy(aclmdlRI);
 int aclmdlRICaptureGetInfo(aclrtStream, aclmdlRICaptureStatus *, aclmdlRI *);
 int aclmdlRICaptureThreadExchangeMode(aclmdlRICaptureMode *);
 }

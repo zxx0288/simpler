@@ -12,9 +12,26 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include "task_args.h"
 #include "utils/retained_temp_bump.h"
+
+inline bool
+is_readonly_host_input(const ChipTensor &tensor, const ArgDirection *signature, size_t signature_count, size_t index) {
+    return signature != nullptr && index < signature_count && signature[index] == ArgDirection::IN &&
+           tensor.address_space == AddressSpace::HOST && tensor.transfer == TensorTransfer::H2D && tensor.nbytes() != 0;
+}
+
+// A single tensor needs one contiguous RTS allocation. Its argument packet
+// also reserves one alignment unit and has a 32-bit length.
+inline bool fits_launch_input_packet(uint64_t bytes) { return bytes <= UINT32_MAX - RetainedTempBump::kAlignment; }
+
+inline bool
+is_launch_input_tensor(const ChipTensor &tensor, const ArgDirection *signature, size_t signature_count, size_t index) {
+    return is_readonly_host_input(tensor, signature, signature_count, index) &&
+           fits_launch_input_packet(tensor.nbytes());
+}
 
 inline size_t packed_tensor_staging_bytes(const ChipTensor &tensor) {
     if (tensor.transfer != TensorTransfer::H2D) return 0;

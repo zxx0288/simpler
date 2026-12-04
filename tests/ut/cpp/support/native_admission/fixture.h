@@ -56,6 +56,8 @@ class Runner : public DeviceRunnerBase {
 public:
     explicit Runner(bool managed_workspace = true, AdmissionMode mode = AdmissionMode::Automatic) {
         device_id_ = 0;
+        static int registered_aicore_binary;
+        aicore_bin_handle_ = &registered_aicore_binary;
         timeout_configuration_rc_ = 0;
         max_block_dim_ = block_dim_ = 1;
         if (managed_workspace) EXPECT_EQ(install_staged_workspace(), 0);
@@ -112,6 +114,7 @@ public:
     }
     void note_result_epoch(uint32_t slot, uint64_t epoch) { last_result_epoch_[slot] = epoch; }
     int close_result(uint32_t slot = 0) { return release_device_run_result(slot, last_result_epoch_[slot], true); }
+    void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     void use_other_entry() { callables_[1].host_orch_func_ptr = alternate_entry_points(); }
     void allocate_callable() {
         void *allocation = mem_alloc_.alloc(64);

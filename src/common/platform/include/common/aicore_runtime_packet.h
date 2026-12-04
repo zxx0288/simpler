@@ -20,3 +20,8 @@ struct AicoreRuntimePacket {
     alignas(DeviceRuntimeLaunchDesc) unsigned char descriptor[RUNTIME_LAUNCH_DESCRIPTOR_BYTES];
 };
 static_assert(offsetof(AicoreRuntimePacket, descriptor) == 64);
+
+// The first kernel argument normally holds an aligned Runtime address or zero.
+// This value selects a captured task that publishes its own tensor address.
+inline constexpr uint64_t kPublishLaunchInput = 1;
+inline constexpr size_t kLaunchInputDataOffset = 1024;

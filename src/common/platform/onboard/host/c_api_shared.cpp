@@ -464,6 +464,17 @@ acquire_sm_mirror(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t
     }
 }
 
+static int deliver_launch_inputs(
+    void *ctx, uint32_t slot, HostLaunchInput *inputs, size_t count, std::vector<std::shared_ptr<const void>> *owners
+) {
+    if (!ctx) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->deliver_launch_inputs(slot, inputs, count, owners);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 static int acquire_run_image_staging(
     void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out,
     size_t image_reference_count
@@ -694,6 +705,7 @@ static const HostApiOps g_host_api_ops = {
     .get_retained_temp_buffer = get_retained_temp_buffer,
     .set_retained_temp_buffer = set_retained_temp_buffer,
     .acquire_retained_temp = acquire_retained_temp,
+    .deliver_launch_inputs = deliver_launch_inputs,
     .acquire_graph_staging = acquire_graph_staging,
     .publish_graph_section = publish_graph_section,
     .get_graph_definition_staging = get_graph_definition_staging,
@@ -2084,7 +2096,7 @@ static int prepare_native_run(
         // with no indication of it at all unless a later growth happened to
         // refuse. The cleanup path releases whatever this prepare had taken.
         const int reclaim_rc = runner->reclaim_workspace_obsolete(
-            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args)
+            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args), callable_id
         );
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
         const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot);
