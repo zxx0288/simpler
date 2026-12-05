@@ -13,7 +13,6 @@
 #include "aicpu/device_run_result_base_aicpu.h"
 
 #include <atomic>
-#include <ctime>
 #include "aicpu/native_invocation_completion.h"
 #include "aicpu/device_run_result_aicpu.h"
 
@@ -60,14 +59,6 @@ extern "C" int32_t aicpu_begin_native_invocation(int32_t callbacks, uint64_t reg
 
 extern "C" bool aicpu_accept_runtime_terminal(RunTerminalSelection selection, const void *payload, size_t bytes) {
     return g_native_completion.accept_runtime_terminal(selection, payload, bytes);
-}
-
-extern "C" void aicpu_wait_for_packet_readers() {
-    // A filtered callback can share a CPU with a live reader. Give the reader
-    // CPU time even when CANN dispatched the two with different priorities.
-    constexpr timespec pause{0, 10000};
-    while (!g_native_completion.readers_finished())
-        nanosleep(&pause, nullptr);
 }
 
 extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_t status) {

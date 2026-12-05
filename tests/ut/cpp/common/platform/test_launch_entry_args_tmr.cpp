@@ -21,7 +21,6 @@ using namespace launch_entry_args_test;
 // Everything below is about values only this runtime's descriptor carries.
 #include "tensormap_and_ringbuffer/entry_args.h"
 #include "tensormap_and_ringbuffer/launch_entry_admission.h"
-#include "utils/program_launch_inputs.h"
 #include "aicpu/runtime_launch_view.h"
 
 namespace {
@@ -364,76 +363,4 @@ TEST_F(LaunchEntryArgs, ProgramPreservesSeparateTensorAndScalarCapacities) {
     EXPECT_EQ(output.tensor_count(), CHIP_MAX_TENSOR_ARGS);
     EXPECT_EQ(output.scalar_count(), CHIP_MAX_SCALAR_ARGS);
     EXPECT_EQ(output.scalar(CHIP_MAX_SCALAR_ARGS - 1), uint64_t(CHIP_MAX_SCALAR_ARGS - 1));
-}
-
-TEST_F(LaunchEntryArgs, ProgramEntryAndLateReadersUseTheAddressOwnedByRts) {
-    struct alignas(1024) DeviceInput {
-        std::array<uint8_t, 4> bytes;
-    };
-    struct Delivery {
-        std::weak_ptr<DeviceInput> allocated;
-        size_t calls = 0;
-    } delivery;
-    HostApiOps ops{};
-    ops.launch_owns_execution_image = true;
-    ops.deliver_launch_inputs = [](void *ctx, uint32_t, HostLaunchInput *inputs, size_t count,
-                                   std::vector<std::shared_ptr<const void>> *owners) {
-        auto &state = *static_cast<Delivery *>(ctx);
-        auto reservation = std::make_shared<DeviceInput>();
-        if (count != 1 || inputs[0].bytes != reservation->bytes.size()) return int(PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-        std::memcpy(reservation->bytes.data(), inputs[0].source, inputs[0].bytes);
-        inputs[0].device = reservation->bytes.data();
-        state.allocated = reservation;
-        owners->push_back(std::move(reservation));
-        ++state.calls;
-        return 0;
-    };
-    HostApi api(&delivery, 0, 0, 1, &ops);
-
-    std::array<uint8_t, 4> source{1, 3, 5, 7};
-    const auto expected = source;
-    const uint32_t shape[]{4};
-    ChipStorageTaskArgs caller;
-    caller.add_tensor(make_tensor_external(source.data(), shape, 1, DataType::UINT8, AddressSpace::HOST));
-    caller.add_scalar(89);
-    const ArgDirection signature[]{ArgDirection::IN};
-    ChipStorageTaskArgs bound;
-    ASSERT_EQ(bind_program_launch_inputs(api, caller, signature, 1, bound, runtime.launch_input_owners_), 0);
-    ASSERT_EQ(delivery.calls, 1U);
-    ASSERT_EQ(runtime.prepared_shared_resources().size(), 1U);
-    auto retained = runtime.prepared_shared_resources();
-    auto *device = delivery.allocated.lock()->bytes.data();
-    EXPECT_EQ(bound.tensor(0).buffer.addr, reinterpret_cast<uintptr_t>(device));
-    EXPECT_EQ(bound.tensor(0).address_space, AddressSpace::DEVICE);
-    EXPECT_EQ(packed_temp_bytes(&bound), 0U);
-
-    source.fill(0xff);
-    runtime.set_orch_args(bound);
-    runtime.set_active_callable_id(3);
-    helper.args.run_result_epoch = 19;
-    const simpler::tmr::EntryCallableIdentity program{
-        3, 7, TMR_UNCONSTRAINED_ENTRY_COUNT, TMR_UNCONSTRAINED_ENTRY_COUNT
-    };
-    ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
-    ASSERT_EQ(helper.prepare_entry_args(program), 0);
-    ASSERT_EQ(publish(), 0);
-    auto copied = copy_launch();
-    const auto &header = *static_cast<const KernelArgs *>(copied.data());
-    RuntimeLaunchView view;
-    const auto *control = view.bind(header);
-    ASSERT_NE(control, nullptr);
-    ASSERT_EQ(copied.bytes, view.entry_args().offset + sizeof(ChipTensor) + sizeof(uint64_t));
-    simpler::tmr::EntryArgsStorage consumer{};
-    ASSERT_TRUE(simpler::tmr::admit_launch_entry(*control, view.entry_args(), program, 19, &consumer));
-    EXPECT_EQ(consumer.tensor(0).buffer.addr, reinterpret_cast<uintptr_t>(device));
-
-    // The main callback's args can be recycled after a retirement timeout.
-    // The retained run still owns the allocation named by its AICore consumer.
-    std::memset(copied.data(), 0xba, copied.bytes);
-    runtime.launch_input_owners_.clear();
-    EXPECT_FALSE(delivery.allocated.expired());
-    EXPECT_EQ(std::memcmp(reinterpret_cast<const void *>(consumer.tensor(0).buffer.addr), expected.data(), 4), 0);
-    EXPECT_EQ(consumer.scalar(0), 89U);
-    retained.clear();
-    EXPECT_TRUE(delivery.allocated.expired());
 }

@@ -37,7 +37,6 @@
 
 #include <cstring>
 #include <type_traits>
-#include <memory>
 #include <vector>
 
 #include "common/core_type.h"
@@ -380,10 +379,6 @@ public:
     // =========================================================================
     // Host-only state (not copied to device)
     // =========================================================================
-
-    // A prepared execution keeps each RTS delivery alive for both device streams.
-    std::vector<std::shared_ptr<const void>> launch_input_owners_;
-    const std::vector<std::shared_ptr<const void>> &prepared_shared_resources() const { return launch_input_owners_; }
 
     // Host-side tensor ledger for the run's H2D and D2H transfers. Populated by
     // runtime_maker.cpp from orch_args at bind time, iterated by

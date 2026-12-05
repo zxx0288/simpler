@@ -27,8 +27,6 @@ struct NativeInvocationEntry {
     int32_t (*restore_execution_image)(const void *, size_t){nullptr};
     size_t execution_image_bytes{0};
     int32_t preflight_status{0};
-    void (*wait_for_packet_readers)(){nullptr};
-    bool initialized_image{false};
 
     static int32_t initialize(void *opaque) {
         auto &entry = *static_cast<NativeInvocationEntry *>(opaque);
@@ -39,9 +37,7 @@ struct NativeInvocationEntry {
         if (entry.preflight_status != 0) return entry.preflight_status;
         if (entry.execution_image != nullptr) {
             if (entry.restore_execution_image == nullptr) return -1;
-            const int32_t status = entry.restore_execution_image(entry.execution_image, entry.execution_image_bytes);
-            entry.initialized_image = status == 0;
-            return status;
+            return entry.restore_execution_image(entry.execution_image, entry.execution_image_bytes);
         }
         return rc;
     }
@@ -62,12 +58,7 @@ struct NativeInvocationEntry {
         // Release failures contribute before native completion is published.
         const int release_error = release();
         if (rc == 0 && release_error != 0) rc = -1;
-        if (finish == nullptr) return -1;
-        const int32_t result = finish(gate.callback_index, rc);
-        // A filtered initializer can publish a pointer into its own RTS image.
-        // Peer AICPU workers must finish using that source before it returns.
-        if (gate.status == 0 && initialized_image && wait_for_packet_readers) wait_for_packet_readers();
-        return result;
+        return finish != nullptr ? finish(gate.callback_index, rc) : -1;
     }
     // Callers that hold an affinity binding must use the release overload; the
     // defaults below are for callers that never bound a record.

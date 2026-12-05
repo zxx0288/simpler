@@ -47,8 +47,6 @@ public:
         return true;
     }
 
-    bool readers_finished() const { return finished_.load(std::memory_order_acquire) == expected_; }
-
     // Copy while the runtime snapshot is alive; cleanup must not leave borrowed
     // payload pointers for the last callback to dereference.
     bool accept_runtime_terminal(RunTerminalSelection terminal, const void *payload, size_t bytes) {

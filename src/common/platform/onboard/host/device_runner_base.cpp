@@ -1166,23 +1166,18 @@ int DeviceRunnerBase::install_staged_workspace() {
 }
 
 // Reclaim runs before bind's argument validation. An invalid request has no reuse hint.
-static size_t upcoming_staging_bytes(const ChipStorageTaskArgs *args, const std::vector<ArgDirection> *signature) {
+static size_t upcoming_staging_bytes(const ChipStorageTaskArgs *args) {
     if (args == nullptr || args->tensor_count() < 0 || args->tensor_count() > CHIP_MAX_TENSOR_ARGS) return 0;
     size_t packed = 0;
     for (int i = 0; i < args->tensor_count(); ++i) {
         const auto &tensor = args->tensor(i);
         if (tensor.transfer == TensorTransfer::H2D && !program_h2d_range_valid(tensor)) return 0;
-        if (signature && is_launch_input_tensor(tensor, signature->data(), signature->size(), i)) continue;
-        const size_t bytes = packed_tensor_staging_bytes(tensor);
-        if (bytes > SIZE_MAX - packed || packed + bytes > SIZE_MAX - (RetainedTempBump::kAlignment - 1)) return 0;
-        packed += bytes;
+        packed += packed_tensor_staging_bytes(tensor);
     }
     return RetainedTempBump::allocation_bytes(packed);
 }
 
-int DeviceRunnerBase::reclaim_workspace_obsolete(
-    uint32_t staging_slot, const ChipStorageTaskArgs *args, int32_t callable_id
-) {
+int DeviceRunnerBase::reclaim_workspace_obsolete(uint32_t staging_slot, const ChipStorageTaskArgs *args) {
     // Retired arena addresses must be detached before the ledger can release
     // their backing. This also returns their capacity before an input-staging
     // allocation can refuse a prepare that has not reached arena setup yet.
@@ -1191,10 +1186,7 @@ int DeviceRunnerBase::reclaim_workspace_obsolete(
     // The caller owns proving this thread is attached; this only performs the
     // device releases the ledger has already decided are safe.
     if (!workspace_.enabled() || !workspace_.has_reclaimable()) return 0;
-    const auto it = callables_.find(callable_id);
-    const auto *signature =
-        it != callables_.end() && !execution_mode_latch().is_kernel() ? &it->second.signature : nullptr;
-    return workspace_.reclaim_obsolete(staging_slot, upcoming_staging_bytes(args, signature));
+    return workspace_.reclaim_obsolete(staging_slot, upcoming_staging_bytes(args));
 }
 
 bool DeviceRunnerBase::workspace_report(SimplerWorkspaceReport *out) const { return workspace_.report(out); }
@@ -1479,157 +1471,6 @@ void DeviceRunnerBase::get_graph_definition_staging(uint32_t pipeline_slot, void
     if (staging.empty()) return;
     if (addr != nullptr) *addr = staging.data();
     if (size != nullptr) *size = staging.size();
-}
-
-int DeviceRunnerBase::deliver_launch_inputs(
-    uint32_t slot, HostLaunchInput *inputs, size_t count, std::vector<std::shared_ptr<const void>> *owners
-) {
-    static_assert(kLaunchInputDataOffset == RetainedTempBump::kAlignment);
-    if (!owners || (!inputs && count) || count > CHIP_MAX_TENSOR_ARGS || slot >= submission_storage_.size())
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (!count) return 0;
-    if (!accepts_new_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    for (size_t i = 0; i < count; ++i) {
-        if (!inputs[i].source || !inputs[i].bytes || inputs[i].bytes > UINT32_MAX - kLaunchInputDataOffset ||
-            inputs[i].bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(inputs[i].source))
-            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
-    int rc = ensure_aicore_binary_registered();
-    if (rc != 0) return rc;
-    std::vector<std::shared_ptr<const void>> captured;
-    size_t first = 0;
-    while (first < count) {
-        size_t end = first;
-        size_t used = kLaunchInputDataOffset;
-        while (end < count) {
-            const size_t offset = RetainedTempBump::align_up(used);
-            if (offset > UINT32_MAX || inputs[end].bytes > UINT32_MAX - offset) break;
-            used = offset + inputs[end++].bytes;
-        }
-        std::shared_ptr<const void> owner;
-        rc = capture_launch_input_model(inputs + first, end - first, used, owner);
-        if (rc != 0) return rc;
-        captured.push_back(std::move(owner));
-        first = end;
-    }
-    *owners = std::move(captured);
-    return 0;
-}
-
-int DeviceRunnerBase::capture_launch_input_model(
-    HostLaunchInput *inputs, size_t count, size_t used_bytes, std::shared_ptr<const void> &owner
-) {
-    int rc = 0;
-    auto handle = std::make_shared<LaunchInputModel>();
-    {
-        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
-        rc = reclaim_launch_input_models();
-        if (rc != 0) return rc;
-        launch_input_models_.push_back(handle);
-    }
-    RAIIScopeGuard publish_state([this, model = handle.get()] {
-        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
-        model->creation_ended = true;
-    });
-    // A failed submission can still reference the mailbox. The same ledger
-    // owns partially built models and retries their cleanup on a valid context.
-    handle->mailbox = mem_alloc_.alloc(64, &rc);
-    if (rc != 0) return rc;
-    if (!handle->mailbox) return PTO_RUNTIME_ERR_INTERNAL;
-    rc = device_memset(handle->mailbox, 0, sizeof(uint64_t));
-    if (rc != 0) return rc;
-    rc = rtStreamCreate(&handle->stream, 0);
-    if (rc != 0) return rc;
-    // Small A3 arguments can come from a pool with 64-byte strides.
-    // Select the large-argument allocation path even for a scalar-sized tensor.
-    constexpr size_t min_packet_bytes = 128 * 1024;
-    const size_t packet_bytes = std::max(min_packet_bytes, used_bytes);
-    {
-        // RTS snapshots the host packet during capture. Reuse its pages once
-        // CaptureEnd returns, independently of model execution and readback.
-        std::lock_guard<std::mutex> lock(launch_input_packet_mutex_);
-        void *storage = nullptr;
-        rc = launch_input_packet_.acquire(packet_bytes, kLaunchInputDataOffset, &storage);
-        if (rc != 0) return rc;
-        auto *packet = static_cast<std::byte *>(storage);
-        AicoreLaunchArgs args{};
-        args.runtime_args = kPublishLaunchInput;
-        args.chip_swimlane_aicore_rotation_table = reinterpret_cast<uintptr_t>(handle->mailbox);
-        std::memcpy(packet, &args, sizeof(args));
-        size_t previous = sizeof(args);
-        size_t offset = kLaunchInputDataOffset;
-        for (size_t i = 0; i < count; ++i) {
-            std::memset(packet + previous, 0, offset - previous);
-            std::memcpy(packet + offset, inputs[i].source, inputs[i].bytes);
-            previous = offset + inputs[i].bytes;
-            offset = RetainedTempBump::align_up(previous);
-        }
-        std::memset(packet + previous, 0, packet_bytes - previous);
-        rtArgsEx_t rt_args{};
-        rt_args.args = packet;
-        rt_args.argsSize = static_cast<uint32_t>(packet_bytes);
-        rtTaskCfgInfo_t cfg{};
-        cfg.schemMode = RT_SCHEM_MODE_BATCH;
-        rc = aclmdlRICaptureBegin(handle->stream, ACL_MODEL_RI_CAPTURE_MODE_RELAXED);
-        if (rc != 0) return rc;
-        const int launch_rc =
-            rtKernelLaunchWithHandleV2(aicore_bin_handle_, 0, 1, &rt_args, nullptr, handle->stream, &cfg);
-        rc = aclmdlRICaptureEnd(handle->stream, &handle->model);
-        if (launch_rc != 0) return launch_rc;
-        if (rc != 0 || !handle->model) return rc != 0 ? rc : PTO_RUNTIME_ERR_INTERNAL;
-    }
-    handle->submitted = true;
-    rc = aclmdlRIExecuteAsync(handle->model, handle->stream);
-    if (rc != 0) return rc;
-    rc = aclrtSynchronizeStreamWithTimeout(handle->stream, timeout_config_.stream_sync_timeout_ms);
-    if (rc != 0) return rc;
-    handle->submitted = false;
-    uint64_t address{};
-    rc = rtMemcpy(&address, sizeof(address), handle->mailbox, sizeof(address), RT_MEMCPY_DEVICE_TO_HOST);
-    if (rc != 0) return rc;
-    if (!address || address % RetainedTempBump::kAlignment != 0 ||
-        used_bytes - kLaunchInputDataOffset > UINTPTR_MAX - address) {
-        LOG_ERROR("RTS launch input has an invalid tensor address: 0x%lx", address);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        inputs[i].device = reinterpret_cast<void *>(address);
-        if (i + 1 != count) address += RetainedTempBump::align_up(inputs[i].bytes);
-    }
-    owner = std::move(handle);
-    return 0;
-}
-
-int DeviceRunnerBase::reclaim_launch_input_models() {
-    for (auto it = launch_input_models_.begin(); it != launch_input_models_.end();) {
-        if (!(*it)->creation_ended || (it->use_count() != 1 && !(*it)->reader_retired)) {
-            ++it;
-            continue;
-        }
-        auto &h = **it;
-        if (h.submitted) {
-            const int rc = aclrtSynchronizeStreamWithTimeout(h.stream, timeout_config_.stream_sync_timeout_ms);
-            if (rc != 0) return rc;
-            h.submitted = false;
-        }
-        if (h.model) {
-            const int rc = aclmdlRIDestroy(h.model);
-            if (rc != 0) return rc;
-            h.model = nullptr;
-        }
-        if (h.stream) {
-            const int rc = rtStreamDestroy(h.stream);
-            if (rc != 0) return rc;
-            h.stream = nullptr;
-        }
-        if (h.mailbox) {
-            const int rc = mem_alloc_.free(h.mailbox);
-            if (rc != 0) return rc;
-            h.mailbox = nullptr;
-        }
-        it = launch_input_models_.erase(it);
-    }
-    return 0;
 }
 
 int DeviceRunnerBase::acquire_scheduler_state_storage(
@@ -3618,7 +3459,6 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     for (auto &bind : scheduler_state_storage_)
         bind = {};
     if (abandon_device_resources) {
-        launch_input_models_.clear();
         for (auto &bank : retired_prepared_regions_)
             bank.abandon_after_device_failure();
         retired_prepared_regions_.clear();
@@ -3885,7 +3725,6 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     release_sm_mirrors();
     release_run_image_stagings();
     release_graph_definition_staging();
-    launch_input_packet_ = {};
 
     // Host observations retire independently of the retained device targets.
     // Their backing is released with submission storage below.
@@ -4920,7 +4759,7 @@ int DeviceRunnerBase::reclaim_prepared_storage() {
     const int stream_rc = reclaim_execution_streams();
     if (stream_rc != 0) return stream_rc;
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
-    int first_error = reclaim_launch_input_models();
+    int first_error = 0;
     // A cache's publication still protects its address. Once no preparation
     // retains it, remove the additional lease so ordinary idle trimming works.
     for (auto &storage : temporary_storage_)
@@ -6652,21 +6491,6 @@ bool DeviceRunnerBase::retire_run_workspace(
         // Detach the slot alias while the original preparation keeps its IO
         // allocation. Final observation must never free a successor's staging.
         if (detach_retained_temporary(slot) != 0) return false;
-    }
-    // The ordinary Program's two execution streams have physically retired.
-    // A delayed output readback may keep both the Runtime and its generic
-    // prepared-resource references alive. Neither can submit another reader.
-    if (!execution_mode_latch().is_kernel()) {
-        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
-        for (const auto &record : prepared_uses_) {
-            if (record.identity.pipeline_slot != slot || record.identity.run_epoch != run_epoch) continue;
-            const auto &owners = record.use.resources()->shared_resources_;
-            for (auto &model : launch_input_models_) {
-                if (std::find(owners.begin(), owners.end(), model) != owners.end()) model->reader_retired = true;
-            }
-            break;
-        }
-        if (reclaim_launch_input_models() != 0) return false;
     }
     return true;
 }

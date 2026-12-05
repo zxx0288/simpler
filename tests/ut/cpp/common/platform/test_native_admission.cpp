@@ -39,7 +39,6 @@
 #include "host/raii_scope_guard.h"
 #include "host/kernel_pipeline_contract.h"
 #include "worker/pipeline_contract.h"
-#include "utils/retained_temp_bump.h"
 #include "acl/acl.h"
 #define private public
 #include "chip_worker.h"
@@ -261,7 +260,8 @@ public:
         };
         submission_storage_[0]->fence = std::make_unique<RunCompletionFence>(std::move(ops));
     }
-    void use_input_arguments(size_t count = 1) { callables_.at(1).signature.assign(count, ArgDirection::IN); }
+    void use_input_argument() { callables_.at(1).signature = {ArgDirection::IN}; }
+    void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     std::array<void *, 2> boundary_events(const NativeRunIdentity &identity) const {
         return {
             submission_storage_[identity.pipeline_slot]->fence->boundary_event(
@@ -437,19 +437,18 @@ TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalKeepsRetainedSourceAndSameRequ
     ASSERT_EQ(simpler_set_workspace_budget_ctx(&runner, budget), 0);
     ASSERT_EQ(runner.install_staged_workspace(), 0);
     EXPECT_FALSE(runner.automatic_admission_enabled());
-    // An INOUT result retains its bytes through physical completion. Take its
-    // address before retirement detaches the backing from the slot.
-    runner.use_inout_argument();
+    // Retained input staging dominates the small graph metadata, so quota
+    // pressure does not depend on whether the graph heap is shared.
     Attempt first(runner, 0, 1, budget / 8);
     ASSERT_EQ(first.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_wait_run_completion(&runner, first.storage), 0);
     void *backing = nullptr;
     size_t extent = 0;
     runner.get_retained_temp_buffer(0, &backing, &extent);
     const auto *source = static_cast<const uint8_t *>(backing);
     ASSERT_NE(source, nullptr);
     ASSERT_GT(extent, 0u);
-    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
-    ASSERT_EQ(simpler_wait_run_completion(&runner, first.storage), 0);
     const std::vector<uint8_t> snapshot(source, source + extent);
     SimplerWorkspaceReport held{};
     ASSERT_EQ(simpler_get_workspace_report_ctx(&runner, &held, sizeof(held)), 0);
@@ -659,7 +658,6 @@ TEST_F(NativeAdmissionTest, ManualWorkspaceArenaQuotaReturnsUnavailableBeforeSub
 
 TEST_F(NativeAdmissionTest, ManualWorkspaceBackendFailureRemainsInternal) {
     Runner runner(false, AdmissionMode::FixedGrant);
-    runner.use_inout_argument();
     ASSERT_EQ(simpler_set_workspace_budget_ctx(&runner, 64 * kUnit), 0);
     ASSERT_EQ(runner.install_staged_workspace(), 0);
     EXPECT_FALSE(runner.automatic_admission_enabled());
@@ -682,7 +680,6 @@ TEST_F(NativeAdmissionTest, ManualWorkspaceBackendFailureRemainsInternal) {
 
 TEST_F(NativeAdmissionTest, ManualWorkspaceQuotaRefusalReturnsUnavailableBeforeSubmission) {
     Runner runner(false, AdmissionMode::FixedGrant);
-    runner.use_inout_argument();
     ASSERT_EQ(simpler_set_workspace_budget_ctx(&runner, kUnit), 0);
     ASSERT_EQ(runner.install_staged_workspace(), 0);
     EXPECT_FALSE(runner.automatic_admission_enabled());
@@ -1448,92 +1445,7 @@ TEST_F(NativeAdmissionTest, ObservedProgramOutputReusesStagingWithoutPublishingA
     }
 }
 
-TEST_F(NativeAdmissionTest, RtsInputModelRetainsOriginalBytesUntilBothReadersRetire) {
-    FencedCompletionRunner runner;
-    runner.use_input_arguments(2);
-    Attempt input(runner, 0, 1, 2049);
-    const uint32_t shape[]{3};
-    std::array<uint8_t, 3> second{2, 4, 6};
-    const auto second_expected = second;
-    input.args.add_tensor(make_tensor_external(second.data(), shape, 1, DataType::UINT8, AddressSpace::HOST));
-    ASSERT_EQ(input.prepare(), 0);
-    ASSERT_EQ(control().published_input_addresses.size(), 1u);
-    ASSERT_EQ(control().input_mailbox_downloads, 1u);
-    const void *address = control().published_input_addresses.front();
-    ASSERT_TRUE(native_admission_transport::input_model_owns(address));
-    ASSERT_EQ(reinterpret_cast<uintptr_t>(address) % 1024, 0u);
-    EXPECT_EQ(runner.retained_temp_addr(0), 0u);
-    const auto expected = input.bytes;
-    second.fill(0xaa);
-    std::fill(input.bytes.begin(), input.bytes.end(), 0xff);
-    ASSERT_EQ(simpler_launch_run(&runner, input.storage), 0);
-    const auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(input.storage);
-    const auto boundaries = runner.boundary_events(state->identity());
-    ASSERT_NE(boundaries[0], boundaries[1]);
-    ASSERT_NE(boundaries[1], nullptr);
-    // AICPU has exited while the AICore still has access to both tensors.
-    control().pending_event = boundaries[1];
-    ASSERT_EQ(simpler_poll_run(&runner, input.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
-    ASSERT_TRUE(native_admission_transport::input_model_owns(address));
-    EXPECT_EQ(std::memcmp(address, expected.data(), expected.size()), 0);
-    const auto *second_address = static_cast<const uint8_t *>(address) + RetainedTempBump::align_up(expected.size());
-    EXPECT_EQ(std::memcmp(second_address, second_expected.data(), second_expected.size()), 0);
-    EXPECT_EQ(control().input_model_destroy_attempts, 0u);
-    control().pending_event = nullptr;
-    ASSERT_EQ(simpler_wait_run_completion(&runner, input.storage), 0);
-    EXPECT_FALSE(native_admission_transport::input_model_owns(address));
-    EXPECT_EQ(control().input_model_destroy_attempts, 1u);
-    ASSERT_EQ(simpler_finalize_run(&runner, input.storage), 0);
-}
-
-TEST_F(NativeAdmissionTest, FailedRtsInputModelDestructionIsRetriedAfterPhysicalRetirement) {
-    FencedCompletionRunner runner;
-    Attempt input(runner, 0, 1);
-    ASSERT_EQ(input.prepare(), 0);
-    ASSERT_EQ(control().published_input_addresses.size(), 1u);
-    const void *address = control().published_input_addresses.front();
-    ASSERT_EQ(simpler_launch_run(&runner, input.storage), 0);
-    control().input_model_destroy_rc = -747;
-    const auto reset_fault = RAIIScopeGuard([] {
-        control().input_model_destroy_rc = 0;
-    });
-    EXPECT_EQ(simpler_poll_run(&runner, input.storage), SIMPLER_NATIVE_RUN_POLL_ERROR);
-    EXPECT_EQ(control().input_model_destroy_attempts, 1u);
-    EXPECT_TRUE(native_admission_transport::input_model_owns(address));
-    control().input_model_destroy_rc = 0;
-    ASSERT_EQ(simpler_wait_run_completion(&runner, input.storage), 0);
-    EXPECT_EQ(control().input_model_destroy_attempts, 2u);
-    EXPECT_FALSE(native_admission_transport::input_model_owns(address));
-    ASSERT_EQ(simpler_finalize_run(&runner, input.storage), 0);
-    EXPECT_EQ(control().input_model_destroy_attempts, 2u);
-}
-
-TEST_F(NativeAdmissionTest, FailedRtsInputPublisherKeepsItsModelUntilItsStreamDrains) {
-    FencedCompletionRunner runner;
-    control().input_model_execute_rc = -748;
-    control().input_model_sync_rc = -749;
-    const auto clear_faults = RAIIScopeGuard([] {
-        control().input_model_execute_rc = 0;
-        control().input_model_sync_rc = 0;
-    });
-    Attempt failed(runner, 0, 1);
-    EXPECT_EQ(failed.prepare(), -748);
-    EXPECT_EQ(control().input_model_destroy_attempts, 0u);
-    control().input_model_execute_rc = 0;
-    Attempt retry(runner, 0, 2);
-    EXPECT_EQ(retry.prepare(), -749);
-    EXPECT_GE(control().input_model_sync_calls, 1u);
-    EXPECT_TRUE(control().published_input_addresses.empty());
-    EXPECT_EQ(control().input_model_destroy_attempts, 0u);
-    control().input_model_sync_rc = 0;
-    Attempt next(runner, 0, 3);
-    ASSERT_EQ(next.prepare(), 0);
-    EXPECT_EQ(control().input_model_destroy_attempts, 1u);
-    EXPECT_EQ(control().published_input_addresses.size(), 1u);
-    ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
-}
-
-TEST_F(NativeAdmissionTest, LaunchInputLeavesRetainedOutputStagingForTheNextReadback) {
+TEST_F(NativeAdmissionTest, CurrentInputStagingCoversNextBindAfterLateOutputObservation) {
     FencedCompletionRunner runner;
     runner.use_inout_argument();
     Attempt output(runner, 0, 1);
@@ -1543,10 +1455,11 @@ TEST_F(NativeAdmissionTest, LaunchInputLeavesRetainedOutputStagingForTheNextRead
     ASSERT_EQ(simpler_launch_run(&runner, output.storage), 0);
     ASSERT_EQ(simpler_wait_run_completion(&runner, output.storage), 0);
 
-    runner.use_input_arguments();
+    runner.use_input_argument();
     Attempt input(runner, 0, 2, 2048);
     ASSERT_EQ(input.prepare(), 0);
-    EXPECT_EQ(runner.retained_temp_addr(0), 0u);
+    const auto current = runner.retained_temp_addr(0);
+    ASSERT_NE(current, old);
     ASSERT_EQ(simpler_launch_run(&runner, input.storage), 0);
     ASSERT_EQ(simpler_wait_run(&runner, input.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, input.storage), 0);
@@ -1555,17 +1468,15 @@ TEST_F(NativeAdmissionTest, LaunchInputLeavesRetainedOutputStagingForTheNextRead
     ASSERT_EQ(simpler_finalize_run(&runner, output.storage), 0);
     ASSERT_EQ(control().selected_free_attempts, 0u);
 
-    runner.use_inout_argument();
     Attempt next(runner, 0, 3);
     ASSERT_EQ(next.prepare(), 0);
-    EXPECT_EQ(runner.retained_temp_addr(0), old);
-    EXPECT_EQ(control().selected_free_attempts, 0u);
+    EXPECT_EQ(runner.retained_temp_addr(0), current);
+    EXPECT_EQ(control().selected_free_attempts, 1u);
     ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
 }
 
-TEST_F(NativeAdmissionTest, ArgumentsThatCannotReuseStagingSweepItBeforeBind) {
-    enum class Request { Missing, InvalidRange, RtsInput };
-    for (Request request : {Request::Missing, Request::InvalidRange, Request::RtsInput}) {
+TEST_F(NativeAdmissionTest, MissingOrOutOfRangeArgumentsSweepIdleStagingBeforeBind) {
+    for (bool missing : {true, false}) {
         FencedCompletionRunner runner;
         runner.use_inout_argument();
         Attempt output(runner, 0, 1);
@@ -1579,9 +1490,8 @@ TEST_F(NativeAdmissionTest, ArgumentsThatCannotReuseStagingSweepItBeforeBind) {
         ASSERT_EQ(simpler_finalize_run(&runner, output.storage), 0);
 
         Attempt next(runner, 0, 2);
-        if (request == Request::InvalidRange) --next.args.tensor(0).buffer.size;
-        if (request == Request::RtsInput) runner.use_input_arguments();
-        const auto *args = request == Request::Missing ? nullptr : &next.args;
+        --next.args.tensor(0).buffer.size;
+        const auto *args = missing ? nullptr : &next.args;
         // A distinct release error proves prepare reached the sweep before bind.
         control().selected_free = reinterpret_cast<void *>(staging);
         control().selected_free_rc = -761;
@@ -3346,7 +3256,6 @@ TEST_F(NativeAdmissionTest, ShippedArenaTopologiesAreServiceable) {
 
 TEST_F(NativeAdmissionTest, NativePrepareParksAndDestroysTheAttemptBeforeAnEarlyRetryAttachFailure) {
     Runner runner;
-    runner.use_inout_argument();
     ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
     launched(runner, 0, 10);
     control().ceiling = control().bytes;
@@ -3374,7 +3283,6 @@ TEST_F(NativeAdmissionTest, NativePrepareParksAndDestroysTheAttemptBeforeAnEarly
 
 TEST_F(NativeAdmissionTest, NativePrepareResumesAfterItsLaunchedConsumerRetires) {
     Runner runner;
-    runner.use_inout_argument();
     ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
     launched(runner, 0, 10);
     control().ceiling = control().bytes;
@@ -3393,7 +3301,6 @@ TEST_F(NativeAdmissionTest, NativePrepareResumesAfterItsLaunchedConsumerRetires)
 
 TEST_F(NativeAdmissionTest, NativeAbortAndCloseReleaseParkedPlanAndGrowthPermission) {
     Runner runner;
-    runner.use_inout_argument();
     ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
     launched(runner, 0, 10);
     control().ceiling = control().bytes;
@@ -3410,7 +3317,6 @@ TEST_F(NativeAdmissionTest, NativeAbortAndCloseReleaseParkedPlanAndGrowthPermiss
 }
 TEST_F(NativeAdmissionTest, CloseOwnsAParkedAttemptBeforeItsCallback) {
     Runner runner;
-    runner.use_inout_argument();
     ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
     launched(runner, 0, 10);
     control().ceiling = control().bytes;
@@ -3429,7 +3335,6 @@ TEST_F(NativeAdmissionTest, CloseOwnsAParkedAttemptBeforeItsCallback) {
 
 TEST_F(NativeAdmissionTest, AWaitingPlanCannotReleaseBorrowsWhileItsNativeEpochStillOwnsExecution) {
     Runner runner;
-    runner.use_inout_argument();
     ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
     launched(runner, 0, 10);
     control().ceiling = control().bytes;
@@ -4693,11 +4598,9 @@ TEST_F(NativeAdmissionTest, ProgramReservesSharedStateButNeverAnExternalDescript
             &tensor, reinterpret_cast<const unsigned char *>(header) + view.entry_args().offset, sizeof(tensor)
         );
         EXPECT_EQ(tensor.address_space, AddressSpace::DEVICE);
-        EXPECT_EQ(tensor.transfer, TensorTransfer::NONE);
+        EXPECT_NE(tensor.buffer.addr, reinterpret_cast<uint64_t>(attempt.bytes.data()));
         EXPECT_NE(tensor.buffer.addr, 0u);
-        EXPECT_NE(tensor.buffer.addr, reinterpret_cast<uintptr_t>(attempt.bytes.data()));
         EXPECT_EQ(tensor.buffer.size, attempt.bytes.size());
-        EXPECT_EQ(helper.launch_payload_bytes(), view.entry_args().offset + sizeof(tensor));
     }
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
     EXPECT_EQ(runner.finalize(), 0);

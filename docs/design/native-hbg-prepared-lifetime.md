@@ -10,21 +10,19 @@ For A5 Scalar scheduling, apply the [shared hardware and scheduling premises](..
 A prepared execution refers to immutable `PreparedRunResources`; the runner
 separately tracks `PreparedRunUse` obligations. Destroying a Host run does not
 remove an unresolved device, queued-wait, binding or external-use obligation.
-An external capture model retains its backing across executions until the caller
-ends its model uses. Program-owned input models have one consuming run.
+A completed execution is not authorization to destroy a model's backing.
 
 | Resource | Ownership and last use |
 | -------- | ---------------------- |
 | Caller context, stream and external tensors | Caller-owned; valid through all recorded and in-flight uses. |
 | Callable code and registration | Simpler retains the actual callable lease; referenced code cannot be unregistered. Unrelated callables remain independent. |
 | Runtime descriptor and initial HBG execution image | Onboard Program and Kernel identify both sections by offset and length in the RTS launch packet. RTS owns the snapshot for execution and retains it with a captured model for replay. |
-| Program tensor declared `IN` with `HOST/H2D` | For a nonempty tensor whose bytes and 1024-byte prefix fit the RTS 32-bit argument length, prepare packs eligible inputs together at 1024-byte boundaries. One RTS capture model owns each packet and a private launch reports its aligned base address. Host orchestration and the business kernels use each tensor’s address within the packet directly. The parked plan retains the model across a bind retry. The Program runner can destroy it after both execution streams physically retire. Larger tensors use one contiguous device buffer and a direct H2D copy. |
-| HBG writable execution arena | Simpler shares the current allocation across ordered runs. Each prepared run retains the allocation named by its launch packet. On A2/A3 the entry restores the runtime and shared headers, binds immutable task records in RTS storage, and initializes writable task slots. A5 restores the working image before scheduling. |
+| HBG writable execution arena | Simpler shares the current allocation across ordered runs. Each prepared run retains the allocation named by its launch packet. On A2/A3 the entry restores the runtime and shared headers, binds immutable task records in RTS storage, and initializes writable task slots. A5 restores the complete RTS-delivered image before scheduling. |
 | Pinned sources for explicit copies | Simpler submission storage retains pinned sources for the lifetime of recorded copies and any in-flight DMA. |
 | Shared state and scheduler resources | Simpler retains the shared AICPU/AICore backing, each workspace lease, and scheduler notification and counter owners until the last use. Both device roles receive the same shared addresses. |
 | HBG GM heap | Preparation retains a fixed heap lease through its last use, including external model uses. |
 | Internal streams, fences and caller-order events | Actual stream generation and event storage survive their recording/execution/wait references. |
-| Program staging for writable or unclassified tensors | Simpler retains the storage through its last device use and any required output readback. |
+| Program input staging | Owned by the Program run through observation and cleanup. |
 
 Host orchestration scratch and draft mirrors can be reused after extraction has
 ended their readers. RTS launch snapshots and the Simpler-owned sources of

@@ -121,15 +121,6 @@ extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel)(
     uint64_t chip_swimlane_aicore_rotation_table, uint64_t aicore_pmu_ring_addrs, uint64_t pmu_reg_addrs,
     uint64_t report_epoch
 ) {
-    if (runtime_args == kPublishLaunchInput) {
-#ifndef __DAV_VEC__
-        auto *mailbox = reinterpret_cast<__gm__ uint64_t *>(chip_swimlane_aicore_rotation_table);
-        const auto base = static_cast<uint64_t>(get_para_base()) & 0x0000ffffffffffffULL;
-        *mailbox = base + kLaunchInputDataOffset;
-        dcci(reinterpret_cast<__gm__ void *>(mailbox), cache_line_t::SINGLE_CACHE_LINE);
-#endif
-        return;
-    }
     // Calculate block_idx for this core
 #ifdef __DAV_VEC__
     block_idx = get_block_idx() * get_subblockdim() + get_subblockid() + get_block_num();

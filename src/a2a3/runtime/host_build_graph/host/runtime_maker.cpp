@@ -19,9 +19,11 @@
  *     which bind then invokes per run
  *
  * bind_callable_to_runtime_impl:
- *   - Binds eligible read-only Program inputs at their RTS-owned device
- *     addresses before Host orchestration. Other HOST/H2D tensors use the
- *     pipeline slot's retained temporary buffer. HOST/NONE stays on the host.
+ *   - Gives host-memory tensor arguments slices of the pipeline slot's retained
+ *     temporary buffer, copies every readable input H2D, and records one lease
+ *     each with its transfer directions. The copy is here rather than in
+ *     copy_in_run_inputs_impl because the orchestration entry below reads these
+ *     tensors while it builds the graph
  *   - Runs the resolved orchestration entry to build the graph
  *   - Sets up runtime state for host orchestration
  *
@@ -87,7 +89,7 @@
 #include "host/kernel_pipeline_contract.h"
 #include "utils/device_arena.h"
 #include "utils/retained_temp_bump.h"
-#include "utils/program_launch_inputs.h"
+#include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
 #include "utils/tensor_lease_release.h"
 #include "prepare_callable_common.h"
@@ -1397,29 +1399,27 @@ extern "C" int bind_callable_to_runtime_impl(
     // by the caller's Runtime, and this is where it starts empty.
     runtime->tensor_leases().clear();
 
-    // Each input has its final device address before the callback can copy it
-    // into a scalar, tensor view or Graph Definition. The pending publication
-    // carries the owners through resource waits and captured execution.
+    // The retained temporary buffer is always used on the hbg path — it is an
+    // internal allocation optimization, not user-facing config. The buffer
+    // lives on the runner across runs, one per pipeline slot; here we grow it
+    // to this run's packed size and bump-slice from it. A run holds its
+    // pipeline slot from bind through validate and a concurrent reservation is
+    // admitted only on a distinct slot, so no other run can re-slice this
+    // buffer while these slices are live.
+    //
+    // Inside the args span: growing the buffer is the only device allocation
+    // this phase can make, so a steady-state workload reporting no allocation
+    // cost here is a measurement rather than a definition.
     const BindPhaseMark args_phase = bind_phase_begin();
-    const size_t directions = sig_count > 0 ? static_cast<size_t>(sig_count) : 0;
-    ChipStorageTaskArgs bound_args;
-    std::vector<std::shared_ptr<const void>> input_owners;
-    uint64_t rts_bytes = 0;
-    if (const int rc =
-            bind_program_launch_inputs(*api, *orch_args, signature, directions, bound_args, input_owners, &rts_bytes);
-        rc != 0)
-        return rc;
-    for (auto &owner : input_owners)
-        runtime->retain_pending_resource(std::move(owner));
     RetainedTempBump bump;
-    const size_t required_temp_bytes = packed_temp_bytes(&bound_args);
+    const size_t required_temp_bytes = packed_temp_bytes(orch_args);
     if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
         return rc;
     }
     uint64_t h2d_bytes = 0;
     int h2d_tensors = 0;
     for (int i = 0; i < tensor_count; i++) {
-        ChipTensor t = bound_args.tensor(i);
+        ChipTensor t = orch_args->tensor(i);
 
         // Caller tensors are the one class of address orchestration sees that this
         // pass did not mint, so this is where they are checked against the virtual
@@ -1427,7 +1427,7 @@ extern "C" int bind_callable_to_runtime_impl(
         // as if it were a graph-heap allocation.
         if (t.is_device_memory()) {
             always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "caller tensor reaches into the virtual heap window");
-            LOG_DEBUG("  ChipTensor %d: device address 0x%" PRIx64, i, t.buffer.addr);
+            LOG_DEBUG("  ChipTensor %d: child memory, pass-through (0x%" PRIx64 ")", i, t.buffer.addr);
             // The signature supplies the caller-write set. An uncovered device
             // argument cannot be classified as read-only or writable.
             if (signature == nullptr || i >= sig_count) {
@@ -1474,7 +1474,10 @@ extern "C" int bind_callable_to_runtime_impl(
         // Pure write-only OUTPUT buffers are never read by the kernel and hold
         // no meaningful host content, so they need no copy-in — the
         // kernel defines what it writes and any unwritten bytes are undefined.
-        // Sample remaining readable tensors before the callback can update a HOST/NONE alias.
+        // IN / INOUT (read-before-write) are copied in H2D. The copy happens here
+        // rather than in copy_in_run_inputs_impl because the orchestrator below
+        // runs on the host and reads these tensors while it builds the graph;
+        // that function documents what makes the earlier copy sound.
         bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
         bool needs_copy_in = !is_pure_output;
         if (needs_copy_in) {
@@ -1509,10 +1512,7 @@ extern "C" int bind_callable_to_runtime_impl(
     }
     {
         char attrs[kBindAttrsCapacity];
-        snprintf(
-            attrs, sizeof(attrs), "ntensor=%d h2d=%d bytes=%" PRIu64 " launch_input_bytes=%" PRIu64, tensor_count,
-            h2d_tensors, h2d_bytes, rts_bytes
-        );
+        snprintf(attrs, sizeof(attrs), "ntensor=%d h2d=%d bytes=%" PRIu64, tensor_count, h2d_tensors, h2d_bytes);
         record_bind_phase(HostPhaseKind::BindArgs, args_phase, attrs);
     }
 
@@ -1702,7 +1702,16 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-// Bind obtains each device address before orchestration and establishes the run's copy-back leases.
+/**
+ * Stage one run's inputs. A no-op for this runtime.
+ *
+ * host_build_graph runs its orchestrator on the host during bind, and that
+ * orchestrator reads the input tensors it was given while it builds the graph,
+ * so the bytes have to be in place before orchestration rather than after it —
+ * `bind_callable_to_runtime_impl` copies them there. What makes that sound is
+ * that a bind serves exactly one run: the graph this bind materializes carries
+ * the values it read, so the bytes and the graph belong to the same run.
+ */
 extern "C" int copy_in_run_inputs_impl(const Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
 /**

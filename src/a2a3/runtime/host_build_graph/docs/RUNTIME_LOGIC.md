@@ -47,7 +47,7 @@ addresses populate the per-run dispatch table.
 
 For each run, the host:
 
-1. validates the declared transfers, registers HOST/NONE views with the Host accessor, and binds host-transferred tensors to their final device addresses;
+1. validates and stages external tensors into a run-owned host accessor;
 2. reserves one backing arena for runtime/shared-memory subregions;
 3. binds the runtime to the orchestration DSO;
 4. calls the orchestration entry synchronously;
@@ -102,22 +102,19 @@ An orchestration fatal stops this sequence before the upload. The orchestrator
 runs on the host, so its code is latched in `OrchestratorState::fatal_code` and
 never reaches shared memory; the bind maps it onto the status the caller sees.
 
-For a nonempty onboard Program tensor declared `IN` with `HOST/H2D`, bind
-passes its bytes to RTS during preparation. The tensor must fit in one contiguous
-RTS argument packet, including its 1024-byte prefix and the 32-bit length limit.
-RTS packs the run’s inputs at 1024-byte boundaries, across multiple packets
-when needed. A private capture model owns each packet. Its launch reports the
-base address, so bind has every final tensor address before Host orchestration runs. Tasks, subviews, predicates and
-address-valued scalars all use that address. A parked plan keeps the owner
-through retry and the execution keeps it until its readers have retired.
-
-The remaining transferred tensors use 1024-aligned slices of the pipeline
-slot's retained buffer. This covers writable arguments, inputs without a
-declared direction, inputs exceeding the RTS size limit and simulation.
-Bind copies initial values for readable arguments and records `BufferNoop`
-leases for output readback. The `bind.args` trace reports payload bytes sent
-through RTS in `launch_input_bytes` and explicit H2D tensor count and bytes
-in `h2d` and `bytes`.
+Step 1 gives each caller tensor a slice of the runner's retained temporary buffer
+rather than a per-run `device_malloc` / `device_free` pair: bind packs the run's
+HOST/H2D tensors to a 1024-aligned required size, grows the buffer only when a
+run needs more than is currently retained, and bump-slices each tensor from it,
+so a steady-state workload performs no temporary device allocation at all. The
+slices are recorded as `BufferNoop` leases — validate copies the written ones
+back and releases none, and the buffer itself is freed once at Worker finalize.
+The buffer is per pipeline slot; a run holds its slot from bind through validate
+and a concurrent reservation is admitted only on a distinct slot, so no other
+run can re-slice a buffer whose slices are still live. The mechanism
+(`RetainedTempBump`, `src/common/utils/retained_temp_bump.h`) is shared with
+`tensormap_and_ringbuffer`; that runtime's `RUNTIME_LOGIC.md` §2.4 carries the
+grow/slice details.
 
 HOST/NONE arguments bypass the temporary buffer. They remain HOST views for
 host orchestration's `get_tensor_data` (IN/INOUT) and `set_tensor_data`

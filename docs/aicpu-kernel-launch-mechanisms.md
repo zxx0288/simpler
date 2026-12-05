@@ -226,21 +226,8 @@ contract and returns an error for Host recovery without using an untrusted
 control address. The RTS entry has no independent allocation-length or pointer
 provenance information.
 
-Onboard Program binds each nonempty, declared read-only `IN` tensor with
-`HOST/H2D` transfer to the bytes in a captured AICore launch argument.
-A short execution of the capture writes the tensor's address to an eight-byte
-mailbox. Host orchestration can then embed that device address in descriptors,
-subviews or scalar arguments. HBG and TMR consumers read the captured storage
-directly. The context holds the model until physical execution retires, including
-when the caller delays output collection. A failed drain keeps the backing
-until cleanup proves retirement or confirms a device reset.
-
-Compatible inputs share one capture and one address readback. The next input starts
-a new packet if its aligned slice would exceed the 32-bit length. A single
-tensor exceeding the packet capacity after its 1024-byte prefix uses the
-ordinary contiguous H2D path. Writable bindings retain ordinary staging for
-readback. The TMR entry tail carries the resulting tensor descriptors and
-scalar values. HBG Graph Definitions keep their per-reader launch-envelope view.
+The TMR entry tail carries tensor descriptors and scalar values, not tensor
+storage. HBG Graph Definitions keep their per-reader launch-envelope view.
 In onboard HBG Program and Kernel modes, the packed initial execution image is
 a separate section of the same packet. The native AICPU entry checks the
 section bounds before restoration. A3 restores the mutable prefix to the working

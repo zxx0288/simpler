@@ -82,13 +82,6 @@ struct Control {
     size_t fail_event_create{0};
     int event_destroy_rc{0};
     int capture_info_rc{0};
-    int input_model_execute_rc{0};
-    int input_model_sync_rc{0};
-    int input_model_destroy_rc{0};
-    size_t input_model_destroy_attempts{0};
-    size_t input_model_sync_calls{0};
-    size_t input_mailbox_downloads{0};
-    std::vector<const void *> published_input_addresses;
     bool recording_invalidated{false};
     size_t stream_create_calls{0};
     size_t fail_stream_create{0};
@@ -106,7 +99,6 @@ struct Control {
     std::function<void()> stream_sync_hook;
     std::vector<void *> observed_streams;
     bool events_complete{true};
-    void *pending_event{nullptr};
     bool recording_active{false};
     size_t capture_mode_exchanges{0};
     size_t fail_capture_mode_exchange{0};
@@ -114,6 +106,5 @@ struct Control {
     std::vector<std::pair<void *, const void *>> uploads;
 };
 Control &control();
-bool input_model_owns(const void *address);
 void release_provider_state();
 }  // namespace native_admission_transport

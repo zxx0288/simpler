@@ -70,7 +70,7 @@
 #include "common/host_api.h"
 #include "utils/device_arena.h"
 #include "utils/retained_temp_bump.h"
-#include "utils/program_launch_inputs.h"
+#include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
 #include "utils/tensor_lease_copy_in.h"
 #include "utils/tensor_lease_release.h"
@@ -334,7 +334,6 @@ static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader 
 }
 
 static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
-    runtime->launch_input_owners_.clear();
     const TensorLeaseReleaseCounts counts = release_tensor_leases(runtime->tensor_leases_, api);
     LOG_DEBUG(
         "Released tensor leases: freed=%d buffer_noop=%d external_noop=%d", counts.freed, counts.buffer_noop,
@@ -611,6 +610,7 @@ static bool copy_in_device_args(
     STRACE_A("chip.run.bind.args", "");
     for (int i = 0; i < tensor_count; i++) {
         ChipTensor t = orch_args->tensor(i);
+
         if (t.is_device_memory()) {
             LOG_DEBUG("  ChipTensor %d: child memory, pass-through (0x%" PRIx64 ")", i, t.buffer.addr);
             out->add_tensor(t);
@@ -974,27 +974,19 @@ extern "C" int bind_callable_to_runtime_impl(
     // runtime provides the uniform HostApiOps table. The buffer itself lives on
     // the runner across runs; here we grow it to this run's packed size and
     // bump-slice from it.
+    RetainedTempBump bump;
+    const size_t required_temp_bytes = packed_temp_bytes(orch_args);
+    if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
+        return rc;
+    }
+
     auto bind_cleanup = RAIIScopeGuard([&]() {
         runtime->scope_stats_capacity_ = {};
         release_run_tensor_leases(runtime, api);
     });
 
-    RetainedTempBump bump;
-    runtime->launch_input_owners_.clear();
-    ChipStorageTaskArgs bound_args;
-    const size_t directions = sig_count > 0 ? static_cast<size_t>(sig_count) : 0;
-    if (const int rc = bind_program_launch_inputs(
-            *api, *orch_args, signature, directions, bound_args, runtime->launch_input_owners_
-        );
-        rc != 0)
-        return rc;
-    const size_t required_temp_bytes = packed_temp_bytes(&bound_args);
-    if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
-        return rc;
-    }
-
     ChipStorageTaskArgs device_args;
-    if (!copy_in_device_args(runtime, api, &bound_args, signature, sig_count, &bump, &device_args)) {
+    if (!copy_in_device_args(runtime, api, orch_args, signature, sig_count, &bump, &device_args)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 

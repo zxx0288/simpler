@@ -20,7 +20,6 @@
 
 #include <stdint.h>
 
-#include "aicpu/cache_maintenance.h"
 #include "common/lane_mask.h"
 
 inline constexpr int32_t INVALID_KERNEL_ID = -1;
@@ -49,11 +48,7 @@ struct DispatchPredicate {
     bool pass() const {
         if (op == PredicateOp::NONE) return true;
         int64_t v = 0;
-        // A peer scheduler may still cache this GM line from an earlier
-        // invocation. Refresh only the element it is about to read.
-        const auto *element = reinterpret_cast<const void *>(addr);
-        cache_invalidate_range(element, elem_size);
-        __builtin_memcpy(&v, element, elem_size);
+        __builtin_memcpy(&v, reinterpret_cast<const void *>(addr), elem_size);
         uint32_t bits = static_cast<uint32_t>(elem_size) * 8u;
         if (bits < 64u) {
             int64_t shift = static_cast<int64_t>(64u - bits);
