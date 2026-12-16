@@ -1117,10 +1117,13 @@ TEST(ChipRunLaneTest, PollAndBoundedWaitReturnWhileAnotherObserverHoldsTheLane) 
         });
     }
     auto poller = std::async(std::launch::async, [&] {
-        EXPECT_FALSE(run.done());
+        return run.done();
+    });
+    auto bounded = std::async(std::launch::async, [&] {
         return successor.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(20));
     });
     const auto polled = poller.wait_for(std::chrono::seconds(5));
+    const auto waited = bounded.wait_for(std::chrono::seconds(5));
     {
         std::lock_guard<std::mutex> lock(g_wait_mu);
         g_release_wait = true;
@@ -1130,6 +1133,8 @@ TEST(ChipRunLaneTest, PollAndBoundedWaitReturnWhileAnotherObserverHoldsTheLane) 
     EXPECT_TRUE(entered);
     EXPECT_EQ(polled, std::future_status::ready);
     EXPECT_FALSE(poller.get());
+    EXPECT_EQ(waited, std::future_status::ready);
+    EXPECT_FALSE(bounded.get());
     EXPECT_TRUE(waiter.get());
     EXPECT_TRUE(run.done());
     EXPECT_TRUE(successor.wait_until(ChipRun::Deadline::max()));
