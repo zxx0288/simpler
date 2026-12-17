@@ -1360,6 +1360,9 @@ bool ChipRun::done() {
     std::unique_lock<std::mutex> lk(lane_->mu, std::try_to_lock);
     if (!lk.owns_lock()) return false;
     if (run_->owner == ChipRunOwner::Caller) return run_->native_context_destroyed && run_->caller_last_use_proven;
+    // A failed poll does not prove last use. Only a waiter or an explicit
+    // observer may enter the blocking cleanup that a successor deferred.
+    if (run_->poll_cleanup_pending) return run_->phase == ChipRunState::Phase::TERMINAL;
     return lane_->progress(run_);
 }
 

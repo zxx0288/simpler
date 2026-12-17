@@ -62,6 +62,7 @@ def chip(monkeypatch, request):
     class NativeRun:
         wait_count = 0
         _owner_recovery_required = True
+        lane_poisoned = True
 
         def done(self):
             return self not in live
@@ -142,8 +143,9 @@ def test_close_revisits_successor_after_draining_its_failed_predecessor(chip, mo
     monkeypatch.setattr(chip.worker, "_accepted_run_handles", SuccessorFirst(chip.worker._accepted_run_handles))
     monkeypatch.setattr(later, "wait", wait_successor)
     monkeypatch.setattr(earlier, "wait", wait_predecessor)
-    with pytest.raises(failure_type, match="507015"):
+    with pytest.raises(failure_type, match="507015") as caught:
         chip.worker.close()
+    assert chip.worker._ordered_cleanup_error is caught.value
     assert visits == ["successor", "predecessor", "successor"]
     assert not chip.live and not chip.worker._accepted_run_handles
     assert chip.impl.finalized

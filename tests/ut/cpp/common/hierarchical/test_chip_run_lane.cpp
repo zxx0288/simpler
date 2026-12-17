@@ -907,6 +907,8 @@ TEST(ChipRunLaneTest, BoundedSuccessorDefersFailedPredecessorCleanup) {
             EXPECT_GE(elapsed, std::chrono::milliseconds(20));
             EXPECT_LT(elapsed, std::chrono::milliseconds(300));
             EXPECT_TRUE(first.lane_poisoned());
+            // Neither status query may turn a deferred poll error into a device wait.
+            EXPECT_FALSE(first.done());
             EXPECT_FALSE(second.done());
             EXPECT_FALSE(second.launched());
             EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1"}));
@@ -919,6 +921,7 @@ TEST(ChipRunLaneTest, BoundedSuccessorDefersFailedPredecessorCleanup) {
                     std::string::npos
                 );
             }
+            EXPECT_TRUE(first.done());
             EXPECT_THROW(second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
             EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 1);
             EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
