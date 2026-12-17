@@ -828,7 +828,11 @@ TEST(ChipRunLaneJoinedLaunchTest, BoundedWaitKeepsDeclinedSuccessorLiveUntilPred
     ASSERT_FALSE(second.done());
     ASSERT_FALSE(second.launched());
 
-    EXPECT_FALSE(second.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(20)));
+    const auto start = ChipRun::Clock::now();
+    EXPECT_FALSE(second.wait_until(start + std::chrono::milliseconds(20)));
+    const auto elapsed = ChipRun::Clock::now() - start;
+    EXPECT_GE(elapsed, std::chrono::milliseconds(20));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(300));
     EXPECT_EQ(second.credit_deadline_for_test(), ChipRun::Deadline{});
     EXPECT_FALSE(second.launched());
     EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));

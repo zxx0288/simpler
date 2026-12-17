@@ -865,7 +865,11 @@ TEST(ChipRunLaneTest, OnlyAnUnboundedSuccessorWaitFinishesItsObservedPredecessor
     EXPECT_FALSE(second.done());
     EXPECT_FALSE(second.launched());
     g_complete[1] = true;
-    EXPECT_FALSE(second.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(20)));
+    const auto start = ChipRun::Clock::now();
+    EXPECT_FALSE(second.wait_until(start + std::chrono::milliseconds(20)));
+    const auto elapsed = ChipRun::Clock::now() - start;
+    EXPECT_GE(elapsed, std::chrono::milliseconds(20));
+    EXPECT_LT(elapsed, std::chrono::milliseconds(300));
     EXPECT_FALSE(second.launched());
     EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
     EXPECT_EQ(
@@ -876,6 +880,45 @@ TEST(ChipRunLaneTest, OnlyAnUnboundedSuccessorWaitFinishesItsObservedPredecessor
     EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
     lane.close();
     worker.finalize();
+}
+
+TEST(ChipRunLaneTest, BoundedSuccessorDefersFailedPredecessorCleanup) {
+    for (bool observe : {false, true}) {
+        ChipWorker worker;
+        prime_worker(worker);
+        ChipRunLane lane(worker);
+        ChipRun first = submit(lane, 101, 0);
+        ChipRun second = submit(lane, 102, 1);
+        if (observe) {
+            ASSERT_FALSE(first.progress_observation());
+            g_observation_rc = 507047;
+        } else {
+            g_poll_rc[0] = -908;
+        }
+
+        // Neither kind of poll failure proves last use. Only the predecessor's
+        // observer may enter the unbounded native wait during a timed retry.
+        const auto start = ChipRun::Clock::now();
+        EXPECT_FALSE(second.wait_until(start + std::chrono::milliseconds(20)));
+        const auto elapsed = ChipRun::Clock::now() - start;
+        EXPECT_GE(elapsed, std::chrono::milliseconds(20));
+        EXPECT_LT(elapsed, std::chrono::milliseconds(300));
+        EXPECT_TRUE(first.lane_poisoned());
+        EXPECT_FALSE(second.done());
+        EXPECT_FALSE(second.launched());
+        EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1"}));
+        try {
+            (void)first.wait_until(ChipRun::Deadline::max());
+            ADD_FAILURE() << "expected the original predecessor error";
+        } catch (const std::runtime_error &error) {
+            EXPECT_NE(std::string(error.what()).find(observe ? "507047" : "-908"), std::string::npos);
+        }
+        EXPECT_THROW(second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 1);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+        EXPECT_THROW(lane.close(), std::runtime_error);
+        worker.finalize();
+    }
 }
 
 TEST(ChipRunLaneTest, CooperativeObservationExpiryPoisonsWithoutClaimingPhysicalEnd) {
@@ -1106,6 +1149,7 @@ TEST(ChipRunLaneTest, PollAndBoundedWaitReturnWhileAnotherObserverHoldsTheLane) 
         std::lock_guard<std::mutex> lock(g_wait_mu);
         g_release_wait = false;
     }
+    g_complete[1] = true;  // The successor can progress once the owner unlocks.
     auto waiter = std::async(std::launch::async, [&] {
         return run.wait_until(ChipRun::Deadline::max());
     });
@@ -1120,10 +1164,23 @@ TEST(ChipRunLaneTest, PollAndBoundedWaitReturnWhileAnotherObserverHoldsTheLane) 
         return run.done();
     });
     auto bounded = std::async(std::launch::async, [&] {
-        return successor.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(20));
+        const auto start = ChipRun::Clock::now();
+        const bool done = successor.wait_until(start + std::chrono::milliseconds(20));
+        const auto elapsed = ChipRun::Clock::now() - start;
+        EXPECT_GE(elapsed, std::chrono::milliseconds(20));
+        EXPECT_LT(elapsed, std::chrono::milliseconds(300));
+        return done;
     });
     const auto polled = poller.wait_for(std::chrono::seconds(5));
     const auto waited = bounded.wait_for(std::chrono::seconds(5));
+    std::promise<void> retry_started;
+    auto retry = std::async(std::launch::async, [&] {
+        const auto deadline = ChipRun::Clock::now() + std::chrono::seconds(3);
+        retry_started.set_value();
+        return successor.wait_until(deadline);
+    });
+    const auto started = retry_started.get_future().wait_for(std::chrono::seconds(5));
+    const auto pending = retry.wait_for(std::chrono::milliseconds(10));
     {
         std::lock_guard<std::mutex> lock(g_wait_mu);
         g_release_wait = true;
@@ -1135,6 +1192,9 @@ TEST(ChipRunLaneTest, PollAndBoundedWaitReturnWhileAnotherObserverHoldsTheLane) 
     EXPECT_FALSE(poller.get());
     EXPECT_EQ(waited, std::future_status::ready);
     EXPECT_FALSE(bounded.get());
+    EXPECT_EQ(started, std::future_status::ready);
+    EXPECT_EQ(pending, std::future_status::timeout);
+    EXPECT_TRUE(retry.get());
     EXPECT_TRUE(waiter.get());
     EXPECT_TRUE(run.done());
     EXPECT_TRUE(successor.wait_until(ChipRun::Deadline::max()));
