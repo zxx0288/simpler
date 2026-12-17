@@ -571,6 +571,13 @@ struct ChipRunLaneState {
         } catch (...) {
             finalized = no_submission_released;
             const std::exception_ptr finalize_error = std::current_exception();
+            // A plain poll only signalled that cleanup was needed. Prefer the
+            // terminal device error, keeping independent lane failures intact.
+            if (run->poll_cleanup_pending && !run->observation_started) {
+                if (poison == run->error) poison = finalize_error;
+                if (run->poison_error == run->error) run->poison_error = finalize_error;
+                run->error = finalize_error;
+            }
             if (run->error == nullptr) run->error = finalize_error;
             if (!finalized) poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
         }

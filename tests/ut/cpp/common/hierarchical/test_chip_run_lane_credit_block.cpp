@@ -384,13 +384,19 @@ TEST(ChipRunLaneCreditBlockTest, CallerDeadlineBoundsRelockAfterCreditWait) {
     struct Gates {
         std::promise<void> credit_entered;
         std::promise<void> native_entered;
+        std::shared_future<void> holding_lane = native_entered.get_future().share();
         std::promise<void> release_native;
     } gates;
     static Gates *active;
     active = &gates;
-    worker.credit_wait_fn_ = [](void *ctx, uint64_t seen, int32_t ms) {
-        if (g_credit_waits.load() == 0) active->credit_entered.set_value();
-        return credit_wait(ctx, seen, ms);
+    worker.credit_wait_fn_ = [](void *, uint64_t, int32_t ms) {
+        const auto entered = ChipRun::Clock::now();
+        if (g_credit_waits.fetch_add(1) == 0) active->credit_entered.set_value();
+        // Return credit while the first observer still holds the lane and
+        // the caller has time left to attempt the bounded relock.
+        EXPECT_EQ(active->holding_lane.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_LT(ChipRun::Clock::now() - entered, std::chrono::milliseconds(ms));
+        return 1;
     };
     worker.wait_run_fn_ = [](void *ctx, void *runtime) {
         if (slot_of(runtime) == 0) {
@@ -417,7 +423,7 @@ TEST(ChipRunLaneCreditBlockTest, CallerDeadlineBoundsRelockAfterCreditWait) {
     auto observer = std::async(std::launch::async, [&] {
         return first.wait_until(ChipRun::Deadline::max());
     });
-    const auto native = gates.native_entered.get_future().wait_for(std::chrono::seconds(5));
+    const auto native = gates.holding_lane.wait_for(std::chrono::seconds(5));
     const auto result = bounded.wait_for(std::chrono::seconds(1));
     gates.release_native.set_value();
     EXPECT_EQ(credit, std::future_status::ready);
