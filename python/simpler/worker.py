@@ -84,6 +84,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
@@ -18078,7 +18079,16 @@ class Worker:
                 # drained, so this is the complete accepted set. Wait outside
                 # the lifecycle CV: handle retirement acquires the same lock.
                 assert drain_deadline is not None
-                for handle in handles_to_drain:
+                # An unordered L2 snapshot can put a successor ahead of its
+                # predecessor. A finite successor wait cannot finish a failed
+                # predecessor's deferred native cleanup. Give each direct run
+                # a turn, keeping the original deadline for the entire drain.
+                pending = deque(handles_to_drain)
+                quantum = None
+                if self.level == 2 and len(pending) > 1:
+                    quantum = (drain_deadline - _monotonic()) / (len(pending) + 1)
+                while pending:
+                    handle = pending.popleft()
                     remaining = drain_deadline - _monotonic()
                     if remaining <= 0:
                         drain_deadline_expired = True
@@ -18090,8 +18100,20 @@ class Worker:
                             # claimed ticket before that pass.
                             handle._drain_framework_for_close(drain_deadline)
                         else:
-                            handle.wait(remaining)
+                            handle.wait(min(remaining, quantum) if quantum is not None and pending else remaining)
                     except BaseException as exc:  # noqa: BLE001
+                        if (
+                            quantum is not None
+                            and pending
+                            and isinstance(exc, TimeoutError)
+                            and not (isinstance(handle, PreparedSubmission) and handle._framework_claimed)
+                        ):
+                            # Only retry an expired slice. A terminal TimeoutError
+                            # is cached on the handle and must reach the caller.
+                            with handle._cv:
+                                if handle._error is not exc:
+                                    pending.append(handle)
+                                    continue
                         if isinstance(exc, CommTeardownDeferred):
                             if deferred_run_error is None:
                                 deferred_run_error = exc
