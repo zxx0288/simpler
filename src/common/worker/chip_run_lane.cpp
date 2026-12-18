@@ -558,6 +558,16 @@ struct ChipRunLaneState {
         // previously confirmed terminal results no longer enter this path.
         const std::exception_ptr prior_poison = poison;
         if (prior_poison != nullptr && run->poison_error == nullptr) run->poison_error = prior_poison;
+        auto record_finalize_error = [&](const std::exception_ptr &finalize_error) {
+            // A plain poll only signalled that cleanup was needed. Prefer the
+            // terminal device error, keeping independent lane failures intact.
+            if (run->poll_cleanup_pending && !run->observation_started) {
+                if (poison == run->error) poison = finalize_error;
+                if (run->poison_error == run->error) run->poison_error = finalize_error;
+                run->error = finalize_error;
+            }
+            if (run->error == nullptr) run->error = finalize_error;
+        };
         bool finalized = true;
         bool no_submission_released = false;
         try {
@@ -567,18 +577,11 @@ struct ChipRunLaneState {
                 &run->native_context_destroyed
             );
         } catch (const CoreSwimlaneCaptureFailed &) {
-            if (run->error == nullptr) run->error = std::current_exception();
+            record_finalize_error(std::current_exception());
         } catch (...) {
             finalized = no_submission_released;
             const std::exception_ptr finalize_error = std::current_exception();
-            // A plain poll only signalled that cleanup was needed. Prefer the
-            // terminal device error, keeping independent lane failures intact.
-            if (run->poll_cleanup_pending && !run->observation_started) {
-                if (poison == run->error) poison = finalize_error;
-                if (run->poison_error == run->error) run->poison_error = finalize_error;
-                run->error = finalize_error;
-            }
-            if (run->error == nullptr) run->error = finalize_error;
+            record_finalize_error(finalize_error);
             if (!finalized) poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
         }
         if (joined_failure != nullptr && !no_submission_released) poison_with(run, joined_failure);

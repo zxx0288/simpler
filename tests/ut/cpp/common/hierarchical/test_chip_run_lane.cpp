@@ -884,7 +884,7 @@ TEST(ChipRunLaneTest, OnlyAnUnboundedSuccessorWaitFinishesItsObservedPredecessor
 
 TEST(ChipRunLaneTest, BoundedSuccessorDefersFailedPredecessorCleanup) {
     for (bool observe : {false, true}) {
-        for (int terminal_rc : {0, 507015}) {
+        for (int terminal_rc : {0, 507015, static_cast<int>(SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION)}) {
             ChipWorker worker;
             prime_worker(worker);
             ChipRunLane lane(worker);
@@ -916,10 +916,10 @@ TEST(ChipRunLaneTest, BoundedSuccessorDefersFailedPredecessorCleanup) {
                 (void)first.wait_until(ChipRun::Deadline::max());
                 ADD_FAILURE() << "expected the original predecessor error";
             } catch (const std::runtime_error &error) {
-                EXPECT_NE(
-                    std::string(error.what()).find(observe ? "507047" : (terminal_rc ? "507015" : "-908")),
-                    std::string::npos
-                );
+                const char *terminal = terminal_rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION ?
+                                           "Core Swimlane capture publication failed" :
+                                           (terminal_rc ? "507015" : "-908");
+                EXPECT_NE(std::string(error.what()).find(observe ? "507047" : terminal), std::string::npos);
             }
             EXPECT_TRUE(first.done());
             EXPECT_THROW(second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
