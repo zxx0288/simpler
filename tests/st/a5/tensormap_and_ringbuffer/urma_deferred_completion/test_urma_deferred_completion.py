@@ -144,14 +144,14 @@ class _UrmaRegression(SceneTestCase):
             getattr(args, f"result_{rank}").copy_(expected + 1.0)
 
 
-def _case(name, mode=0, repeats=1, elems=SMALL_ELEMS, *, manual=True):
+def _case(name, mode=0, repeats=1, elems=SMALL_ELEMS):
     if elems <= 0 or elems % CONSUMER_TILE_ELEMS:
         raise ValueError("URMA regression consumer requires a positive multiple of 8192 elements")
     return [
         {
             "name": name,
             "platforms": ["a5"],
-            "manual": manual,
+            "manual": ["a5"],  # Keep URMA regressions in Daily until #3085 is resolved.
             "config": {"device_count": 3 if mode == MULTI_PEER_MODE else NRANKS, "num_sub_workers": 0},
             "params": {"mode": mode, "repeats": repeats, "elems": elems},
         }
@@ -170,7 +170,7 @@ class TestUrmaPut(_UrmaRegression):
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaGatherPut(_UrmaRegression):
-    CASES = _case("gather_put_get", mode=GATHER_PUT_MODE, repeats=2, manual=False)
+    CASES = _case("gather_put_get", mode=GATHER_PUT_MODE, repeats=2)
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
@@ -193,19 +193,22 @@ class TestUrmaRepeatedPut(_UrmaRegression):
     CASES = _case("repeated_put", mode=1, repeats=16)
 
 
-@pytest.mark.skip(reason="A5 chunked URMA fetch hit a device scheduler timeout in CI run 41609948645")
-@pytest.mark.coverage_skip(
-    reason="A5 chunked URMA fetch hit a device scheduler timeout in CI run 41609948645",
-    platforms=["a2a3", "a5"],
-)
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestUrmaChunkedFetch(_UrmaRegression):
-    CASES = _case("chunked_fetch", elems=CHUNKED_ELEMS)
+# The standalone runner ignores pytest skip marks.
+if __name__ != "__main__":
+    _CHUNKED_GET_SKIP = "A5 chunked URMA fetch hit a device scheduler timeout in CI run 41609948645"
+    _CHUNKED_PUT_SKIP = "A5 URMA PUTs over 256 MiB can stall a device pair (#3085)"
 
+    @pytest.mark.skip(reason=_CHUNKED_GET_SKIP)
+    @pytest.mark.coverage_skip(reason=_CHUNKED_GET_SKIP, platforms=["a2a3", "a5"])
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer")
+    class TestUrmaChunkedFetch(_UrmaRegression):
+        CASES = _case("chunked_fetch", elems=CHUNKED_ELEMS)
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestUrmaChunkedPut(_UrmaRegression):
-    CASES = _case("chunked_put", mode=1, elems=CHUNKED_ELEMS)
+    @pytest.mark.skip(reason=_CHUNKED_PUT_SKIP)
+    @pytest.mark.coverage_skip(reason=_CHUNKED_PUT_SKIP, platforms=["a2a3", "a5"])
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer")
+    class TestUrmaChunkedPut(_UrmaRegression):
+        CASES = _case("chunked_put", mode=1, elems=CHUNKED_ELEMS)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <type_traits>
 
 #include "assert_compat.h"
@@ -82,21 +83,17 @@
 // TaskId::GLOBAL_TASK_MAX_NUM, which is the width of the parent field a
 // sub-task's id carries its modular task's local id in.
 //
-// This is the default; `CallConfig.runtime_env.ring_task_window` overrides it per
-// task. The host mirror is allocated at whatever size is in effect and committed
+// Worker initialization can override this default via runtime_env.ring_task_window[0].
+// The host mirror is allocated at the configured size and committed
 // by first touch, so a run pays only for the slots and argument-pool bytes it
 // actually writes. Raising it costs virtual address space, bounded by the int32
 // reach of a payload's self-relative region deltas (checked in
 // SharedMemoryHandle::init).
 #define CHIP_DEFAULT_GRAPH_TASKS 16384
 
-// host_build_graph carries no per-scope-depth task partition: host-orch builds
-// the whole graph on the host and the device runs it once without reclaim. tmr's
-// multi-ring design existed only to let inner scopes reclaim independently under
-// small rings; with no reclaim and a whole-graph-resident task table, per-depth
-// isolation is moot. The RuntimeEnv ABI still carries RUNTIME_ENV_RING_COUNT
-// slots because it is shared with tmr; this runtime reads none of them and warns
-// when one is set (see bind_callable_to_runtime_impl).
+// HBG builds a whole graph on the host and executes it without reclaiming
+// inner scopes. It uses slot 0 for task capacity and, on A2/A3 and A5, heap
+// capacity. WSE sizes its heap after orchestration. HBG has no dependency pool.
 
 // Memory pools (total = value)
 #define CHIP_TENSORMAP_POOL_SIZE (65536)  // TensorMap entry pool
@@ -495,8 +492,9 @@ struct TaskPayload {
      * @param args                Task arguments (tensors + scalars)
      * @param result  Materialized output tensors (from TensorCreateInfo path)
      */
-    void
-    init(const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, OutputLayout &layout) {
+    void init(
+        const CoreTaskArgs &args, TaskOutputTensors &result, TaskAllocResult &alloc_result, const OutputLayout &layout
+    ) {
         tensor_count = args.tensor_count();
         scalar_count = args.scalar_count();
 
@@ -529,8 +527,8 @@ struct TaskPayload {
         // runs over, so an unset predicate reads back as whatever the slot last held —
         // and compact_live_image translates predicate.addr as a graph-heap address
         // for every submitted slot. An ordinary task overwrites this right
-        // after init(); a hidden-alloc task has nothing following it, so this is
-        // the only value its predicate ever gets.
+        // after init(); alloc_tensors() initializes its hidden-alloc payload
+        // directly without calling init().
         predicate = DispatchPredicate{};
         dump_metadata = {};
 #if SIMPLER_DFX

@@ -51,12 +51,25 @@ def _compile(platform, runtime, host_controls):
     return compile_chip_callable_spec(spec, platform, runtime, key)
 
 
+def _seed_caller_state(lib, stream, allocation, host, nbytes):
+    assert lib.aclrtCreateStream(ctypes.byref(stream)) == 0
+    assert lib.aclrtMalloc(ctypes.byref(allocation), nbytes, 0) == 0
+    assert allocation.value is not None
+    assert lib.aclrtMallocHost(ctypes.byref(host), nbytes) == 0
+    assert host.value is not None
+    values = (ctypes.c_int32 * 16).from_address(host.value)
+    values[:] = [7] * 16
+    assert lib.aclrtMemcpyAsync(allocation, nbytes, host, nbytes, 1, stream) == 0
+    return values
+
+
 def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=None, refusal_phase=None):  # noqa: PLR0912, PLR0915 -- one subprocess owns all resources through retirement
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         CallConfig,
         DataType,
         RunPreparationRefused,
+        RuntimeEnv,
         TaskArgs,
         Tensor,
         TensorArgType,
@@ -120,7 +133,20 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
                 caller_device_acquired = True
                 assert lib.rtCtxGetCurrent(ctypes.byref(caller_context)) == 0
         handle = owner.register(target)
-        owner.init(borrowed_context_generation=77 if borrowed else None)
+        capacity = (
+            RuntimeEnv(ring_task_window=64, ring_heap=1 << 20)
+            if workspace_budget is not None or refusal_phase is not None
+            else None
+        )
+        if workspace_budget == 1024 and runtime == "tensormap_and_ringbuffer":
+            # TMR reserves the first instance at init. The finally block checks
+            # the caller's context, stream and allocation after closing the worker.
+            assert borrowed and lib is not None
+            values = _seed_caller_state(lib, stream, allocation, host, nbytes)
+            with pytest.raises(RuntimeError, match="borrowed init failed with code -1007"):
+                owner.init(borrowed_context_generation=77, runtime_env=capacity)
+            return
+        owner.init(borrowed_context_generation=77 if borrowed else None, runtime_env=capacity)
         if workspace_budget is not None:
             status, report = owner._chip_worker.workspace_report()
             assert status == "available"
@@ -128,19 +154,10 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             assert report["budget_enforced"] == bool(workspace_budget)
             assert report["coverage_is_partial"] == 1
         config = CallConfig()
-        if workspace_budget is not None:
-            config.runtime_env.ring_task_window = 64
-            config.runtime_env.ring_heap = 1 << 20
+        config.outer_calendar_hash = 0
         if lib is not None:
-            assert lib.aclrtCreateStream(ctypes.byref(stream)) == 0
-            assert lib.aclrtMalloc(ctypes.byref(allocation), nbytes, 0) == 0
-            assert allocation.value is not None
-            assert lib.aclrtMallocHost(ctypes.byref(host), nbytes) == 0
-            assert host.value is not None
+            values = _seed_caller_state(lib, stream, allocation, host, nbytes)
             state = Buffer.wrap(address=allocation.value, nbytes=nbytes, location=owner.device_location)
-            values = (ctypes.c_int32 * 16).from_address(host.value)
-            values[:] = [7] * 16
-            assert lib.aclrtMemcpyAsync(allocation, nbytes, host, nbytes, 1, stream) == 0
         else:
             memory = owner.device_memory()
             state = memory.malloc(nbytes)
@@ -156,8 +173,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             rejected.add_scalar(1)
             rejected.add_scalar(777)
             rejected_config = CallConfig()
-            rejected_config.runtime_env.ring_task_window = 64
-            rejected_config.runtime_env.ring_heap = 1 << 20
+            rejected_config.outer_calendar_hash = 1
             if refusal_phase == "launch":
                 faults.arm_launch_publication_failure()
             else:
@@ -187,6 +203,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
         if workspace_budget == 1024:
             steps = [(1, 11, 11)]
         for active, value, expected in steps:
+            config.outer_calendar_hash = active
             args = TaskArgs()
             args.add_tensor(view, TensorArgType.INOUT)
             if control is not None:

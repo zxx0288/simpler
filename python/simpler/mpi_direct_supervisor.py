@@ -39,6 +39,7 @@ from .mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, _gate_recv, _gate
 from .mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
 
 _EXPORTED_ENV_VARS = (
+    "SIMPLER_MPI_L2_TRACE",
     "PATH",
     "LD_LIBRARY_PATH",
     "LD_PRELOAD",
@@ -457,7 +458,6 @@ def run_supervisor(
     cleanup_reports: dict[int, MpiDirectCleanupReport] | None = None,
     startup_by_rank: Mapping[int, dict] | None = None,
     external_controller: tuple[socket.socket, int] | None = None,
-    external_prewarm_config: tuple | list | None = None,
     expand_l2: bool = True,
 ) -> int:
     """Own a static MPI job and optionally bootstrap each rank before MPI init.
@@ -506,8 +506,6 @@ def run_supervisor(
             manifest = topology.runtime_manifest(session_id)
             if control is not None:
                 manifest["external_controller"] = True
-                if external_prewarm_config is not None:
-                    manifest["prewarm_config"] = external_prewarm_config
             manifest["bootstrap"] = startup_payloads is not None
             manifest["cleanup_report"] = {"job_id": job_id, "port": receiver.port}
             if coordinate_failure:
@@ -534,9 +532,11 @@ def run_supervisor(
                         startup_port=gate_port,
                         first_rank=first_rank,
                     )
-                    proc = subprocess.Popen(
-                        command, start_new_session=True, env={**os.environ, MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
-                    )
+                    # Hydra -genvlist can omit the last environment entry on remote proxies.
+                    launcher_env = {MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
+                    for name, value in os.environ.items():
+                        launcher_env.setdefault(name, value)
+                    proc = subprocess.Popen(command, start_new_session=True, env=launcher_env)
                     external = (
                         (control, {"job_id": job_id, "token": gate_token, "cleanup_port": receiver.port})
                         if control is not None
@@ -584,14 +584,11 @@ def main(argv: list[str] | None = None) -> int:
 def _run_external_controller(fd: int, topology_path: str, session_id: int, python_executable: str) -> int:
     with socket.socket(fileno=fd) as control:
         try:
-            with open(topology_path, encoding="utf-8") as deployment:
-                prewarm_config = json.load(deployment).get("prewarm_config")
             return run_supervisor(
                 topology_path,
                 "",
                 python_executable=python_executable or None,
                 external_controller=(control, session_id),
-                external_prewarm_config=prewarm_config,
             )
         except Exception as exc:  # noqa: BLE001 -- forward the supervisor error over the private socket
             with contextlib.suppress(OSError):

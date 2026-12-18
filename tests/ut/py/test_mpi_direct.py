@@ -12,7 +12,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import shutil
+import select
 import signal
 import socket
 import struct
@@ -45,17 +45,29 @@ from simpler.mpi_direct_supervisor import (
     _mpi_vendor_family,
     _startup_gate,
 )
-from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology, load_runtime_manifest_data
+from simpler.mpi_direct_topology import (
+    MpiDirectTopology,
+    build_l4_mpi_topology,
+    expand_l4_mpi_topology,
+    load_runtime_manifest_data,
+)
 from simpler.mpi_direct_worker_launch import _timed_mpi_call
 from simpler.task_interface import (
+    AddressSpace,
+    ChipCallable,
+    CommBufferSpec,
     DataType,
     RemoteAddressSpace,
     RemoteTensorRef,
+    RuntimeEnv,
     TaskArgs,
+    TaskCompletion,
     TensorArgType,
     _remote_sidecar_for,
 )
 from simpler.worker import RemoteCallable, Worker, _Lifecycle
+
+from examples.workers.l4.direct_mpi_tasks.main import task_args, transfer
 
 
 def _topology_dict(*, second_host: str = "host-a") -> dict:
@@ -87,16 +99,116 @@ def _topology_dict(*, second_host: str = "host-a") -> dict:
     }
 
 
-def test_l4_deployment_declares_callable_targets_before_init():
+@pytest.mark.parametrize("launcher", ["mpirun", "mpiexec"])
+def test_mpi_prerequisites_require_mpirun_on_path(launcher, monkeypatch, require_mpi):
+    require_mpi.cache_clear()
+    try:
+        monkeypatch.setattr("shutil.which", lambda name: f"/mpi/{name}" if name == launcher else None)
+        mpi = SimpleNamespace(get_vendor=lambda: ("MPICH", (4, 3, 2)))
+        monkeypatch.setattr(runtime_mod, "_import_mpi", lambda: mpi)
+        monkeypatch.setattr(supervisor_mod, "_detect_launcher_family", lambda _: "mpich")
+
+        if launcher == "mpiexec":
+            for default_mpich in (False, True):
+                with pytest.raises(pytest.skip.Exception, match="requires mpirun on PATH"):
+                    require_mpi(default_mpich=default_mpich)
+        else:
+            assert require_mpi() == "/mpi/mpirun"
+            with monkeypatch.context() as linux:
+                linux.setattr(sys, "platform", "linux")
+                assert require_mpi(default_mpich=True) == "/mpi/mpirun"
+    finally:
+        require_mpi.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("model", "family", "probe_rc", "outcome"),
+    [
+        ("Ascend910B4-1", "Ascend910B", 0, "skip"),
+        ("Ascend910B2C", "Ascend910B", 0, "skip"),
+        ("Ascend910_9392", "Ascend910_93", 0, "pass"),
+        ("Ascend910B2Z", None, 0, "No CANN platform configuration"),
+        ("Ascend910B2C", "", 0, "Unrecognized Short_SoC_version"),
+        ("Ascend910B2C", "unknown", 0, "Unrecognized Short_SoC_version"),
+        ("Ascend910_9392", None, 1, "SoC probe failed"),
+    ],
+)
+def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model, family, probe_rc, outcome):
+    from tests.st.worker.comm_domain import fabric  # noqa: PLC0415
+    from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify_remote_l2 as scene  # noqa: PLC0415
+
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
+    # Exercise both CANN layouts and prefer the process architecture.
+    arch_dir = "aarch64-linux" if model == "Ascend910B4-1" else "x86_64-linux"
+    monkeypatch.setattr(fabric.host_platform, "machine", lambda: arch_dir.removesuffix("-linux"))
+    configs = tmp_path / arch_dir / "data" / "platform_config"
+    configs.mkdir(parents=True)
+    if family is not None:
+        (configs / f"{model}.ini").write_text(f"Short_SoC_version={family}\n", encoding="utf-8")
+    probe = Mock(return_value=SimpleNamespace(returncode=probe_rc, stdout=json.dumps(model), stderr="ACL failure"))
+    run_nested = Mock()
+    require_mpi = Mock()
+    calls = Mock()
+    calls.attach_mock(require_mpi, "require_mpi")
+    calls.attach_mock(probe, "probe")
+    monkeypatch.setattr(fabric, "subprocess", SimpleNamespace(run=probe))
+    monkeypatch.setattr(scene, "_run_nested_deferred_notify", run_nested)
+    if outcome == "pass":
+        scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
+        run_nested.assert_called_once_with(tmp_path, "a2a3", "127.0.0.1", [4, 5])
+    elif outcome == "skip":
+        with pytest.raises(pytest.skip.Exception, match=fabric.A2_FABRIC_SKIP):
+            scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
+    else:
+        with pytest.raises(pytest.fail.Exception, match=outcome):
+            scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
+    if outcome != "pass":
+        run_nested.assert_not_called()
+    assert calls.mock_calls == [
+        call.require_mpi(native=True, default_mpich=True),
+        call.probe(
+            [sys.executable, "-c", fabric._DEVICE_SOC_PROBE, "4"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("platform", "runtime", "profile"),
+    [
+        ("a2a3", "tensormap_and_ringbuffer", "a3-fabric-v1"),
+        ("a2a3sim", "tensormap_and_ringbuffer", "sim"),
+        ("a2a3sim", "host_build_graph", "sim"),
+        ("a5", "tensormap_and_ringbuffer", "sim"),
+        ("a5sim", "tensormap_and_ringbuffer", "sim"),
+    ],
+)
+def test_l4_deployment_declares_callable_targets_before_init(platform, runtime, profile):
     declaration = {
         "controller_host": "192.0.2.10",
         "children": [
-            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim"},
-            {"host": "192.0.2.10", "device_ids": [4], "platform": "a2a3sim"},
+            {"host": "192.0.2.20", "device_ids": [4], "platform": platform, "runtime": runtime},
+            {"host": "192.0.2.10", "device_ids": [4], "platform": platform, "runtime": runtime},
         ],
     }
     with Worker(level=4, deployment=declaration) as worker:
+        launch = worker._owned_mpi_launch
+        assert launch is not None
+        if platform in ("a5", "a5sim"):
+            assert launch.topology.controller_platform == platform
+        children = launch.topology.children_of(0)
+        assert [(spec.worker_id, spec.host) for spec in children] == [(0, "192.0.2.20"), (1, "192.0.2.10")]
+        for child in children:
+            (chip,) = launch.topology.children_of(child.rank)
+            assert chip.level == 2 and chip.host == child.host and chip.device_ids == (4,)
+            assert child.platform == chip.platform == platform
+            assert child.runtime == chip.runtime == runtime
+            assert child.comm_profile == chip.comm_profile == profile
         declaration["children"].clear()
+        worker.register(ChipCallable.build(signature=[], func_name="dispatch", binary=b"\0", children=[]))
         worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
         with pytest.raises(ValueError, match="workers must name"):
             worker.register(RemoteCallable("app:dispatch"), workers=[2])
@@ -118,6 +230,51 @@ def test_l4_deployment_declares_callable_targets_before_init():
 def test_l4_deployment_rejects_invalid_placements(children, message):
     with pytest.raises(ValueError, match=message):
         Worker(level=4, deployment={"controller_host": "192.0.2.10", "children": children})
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_l4_mpi_places_l2_children_across_hosts(platform):
+    local, remote = "192.0.2.10", "192.0.2.20"
+    deployment = {
+        "controller_host": local,
+        "children": [{"device_ids": [4, 4], "device_ips": [remote, None]}],
+    }
+    with Worker(level=4, platform=platform, deployment=deployment) as worker:
+        assert worker._owned_mpi_launch is not None
+        topology = worker._owned_mpi_launch.topology
+        (node,) = topology.children_of(0)
+        assert node.host == local and node.platform == platform
+        chips = topology.children_of(node.rank)
+        assert [(chip.worker_id, chip.host, chip.device_ids) for chip in chips] == [(0, remote, (4,)), (1, local, (4,))]
+        assert all(chip.platform == platform and chip.comm_profile == "sim" for chip in chips)
+
+
+@pytest.mark.parametrize(
+    ("parent", "children", "message"),
+    [
+        ("a5", [{"device_ids": [0], "runtime": "host_build_graph"}], "tensormap_and_ringbuffer"),
+        ("a5sim", [{"device_ids": [0], "runtime": "host_build_graph"}], "tensormap_and_ringbuffer"),
+        ("a5", [{"device_ids": [0], "platform": "a2a3"}], "platform"),
+        ("a5", [{"device_ids": [0]}, {"role": "subworker", "platform": "a2a3"}], "platform"),
+        (None, [{"device_ids": [0], "platform": "a5"}, {"device_ids": [1]}], "platform"),
+        (None, [{"device_ids": [0]}, {"device_ids": [1], "platform": "a5"}], "platform"),
+        (None, [{"device_ids": [0], "platform": "a5"}, {"device_ids": [1], "platform": "a5sim"}], "platform"),
+    ],
+)
+def test_l4_mpi_rejects_unsupported_a5_placements(parent, children, message):
+    with pytest.raises(ValueError, match=message):
+        Worker(level=4, platform=parent, deployment={"children": children})
+
+
+@pytest.mark.parametrize("parent", ["a5", None])
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"), ({"comm_profile": "a3-fabric-v1"}, "comm_profile")],
+)
+def test_l4_mpi_rejects_unsupported_a5_controller_options(parent, options, message):
+    deployment = {"children": [{"device_ids": [0], "platform": "a5"}]}
+    with pytest.raises(ValueError, match=message):
+        Worker(level=4, platform=parent, deployment=deployment, **options)
 
 
 _RANK_ENV_NAMES = ("OMPI_COMM_WORLD_RANK", "PMI_RANK", "PMIX_RANK", "MV2_COMM_WORLD_RANK", "SLURM_PROCID")
@@ -145,6 +302,131 @@ def test_launcher_rank_fallback_and_native_disagreement(monkeypatch):
     monkeypatch.setenv("PMIX_RANK", "1")
     with pytest.raises(RuntimeError, match="rank variables disagree"):
         runtime_mod._launcher_rank()
+
+
+def _add_interface(sys_class: Path, name: str, state: str = "up"):
+    interface = sys_class / "net" / name
+    interface.mkdir(parents=True)
+    (interface / "operstate").write_text(state + "\n")
+
+
+def _check_mpi_init_devices(expected: str | None, platform: str = "a5"):
+    configured = os.environ.get("UCX_NET_DEVICES")
+
+    def init_thread(*, required):
+        assert os.environ.get("UCX_NET_DEVICES") == expected
+        return required
+
+    mpi = Mock(THREAD_SERIALIZED=2, Init_thread=init_thread)
+    mpi.Is_initialized.return_value = False
+    mpi.COMM_WORLD.Get_rank.return_value = 0
+    mpi.COMM_WORLD.Get_size.return_value = 1
+    runtime_mod._init_mpi(mpi, 0, 1, platform=platform)
+    assert os.environ.get("UCX_NET_DEVICES") == configured
+
+
+@pytest.mark.parametrize(
+    ("platform", "configured", "has_ipourma", "expected"),
+    [
+        ("a5", None, True, "eth2,lo,mlx5_0:1,wt0"),
+        ("a5sim", None, True, "eth2,lo,mlx5_0:1,wt0"),
+        ("a5", "ipourma0", True, "ipourma0"),
+        ("a5", "all", True, "all"),
+        ("a5", None, False, None),
+        ("a2a3", None, True, None),
+    ],
+)
+def test_mpi_init_selects_local_ucx_devices(monkeypatch, tmp_path, platform, configured, has_ipourma, expected):
+    monkeypatch.setattr(runtime_mod, "_SYS_CLASS", tmp_path)
+    interfaces = {"lo": "unknown", "eth2": "up", "eth3": "down", "wt0": "unknown"}
+    if has_ipourma:
+        interfaces.update(ipourma0="unknown", ipourma9="up")
+    for name, state in interfaces.items():
+        _add_interface(tmp_path, name, state)
+    (tmp_path / "infiniband/mlx5_0/ports/1").mkdir(parents=True)
+    if configured is None:
+        monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("UCX_NET_DEVICES", configured)
+
+    _check_mpi_init_devices(expected, platform)
+
+
+@pytest.fixture
+def a5_sys_class(monkeypatch, tmp_path):
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    monkeypatch.setattr(runtime_mod, "_SYS_CLASS", tmp_path)
+    _add_interface(tmp_path, "ipourma0")
+    return tmp_path
+
+
+@pytest.mark.parametrize("incomplete", ["net/eth2", "infiniband/mlx5_0"])
+def test_mpi_init_keeps_ucx_discovery_for_incomplete_sysfs(a5_sys_class, incomplete):
+    _add_interface(a5_sys_class, "lo", "unknown")
+    (a5_sys_class / incomplete).mkdir(parents=True)
+    _check_mpi_init_devices(None)
+
+
+def test_mpi_init_ignores_net_class_attributes_for_ucx(a5_sys_class):
+    _add_interface(a5_sys_class, "lo", "unknown")
+    _add_interface(a5_sys_class / "devices", "bond0")
+    net = a5_sys_class / "net"
+    (net / "bond0").symlink_to(a5_sys_class / "devices/net/bond0", target_is_directory=True)
+    (net / "bonding_masters").write_text("bond0\n")
+    _check_mpi_init_devices("bond0,lo")
+
+
+def test_mpi_init_keeps_ucx_discovery_for_dangling_interface(a5_sys_class):
+    _add_interface(a5_sys_class, "lo", "unknown")
+    (a5_sys_class / "net/eth2").symlink_to(a5_sys_class / "devices/net/eth2", target_is_directory=True)
+    _check_mpi_init_devices(None)
+
+
+@pytest.mark.parametrize("name", ["eth,backup", "all"])
+def test_mpi_init_keeps_ucx_discovery_for_special_names(a5_sys_class, name):
+    _add_interface(a5_sys_class, name)
+    _check_mpi_init_devices(None)
+
+
+def test_mpi_init_keeps_ucx_discovery_without_remaining_devices(a5_sys_class):
+    _add_interface(a5_sys_class, "eth0", "down")
+    _check_mpi_init_devices(None)
+
+
+@pytest.mark.parametrize("ports", [1, 2])
+def test_mpi_init_counts_rdma_ports_towards_ucx_device_limit(a5_sys_class, ports):
+    names = [f"eth{i:02}" for i in range(63)]
+    for name in names:
+        _add_interface(a5_sys_class, name)
+    for port in range(1, ports + 1):
+        (a5_sys_class / f"infiniband/mlx5_0/ports/{port}").mkdir(parents=True)
+    _check_mpi_init_devices(",".join([*names, "mlx5_0:1"]) if ports == 1 else None)
+
+
+def test_mpi_init_discovers_ucx_devices_per_host(a5_sys_class, monkeypatch):
+    _add_interface(a5_sys_class, "eth0")
+    _check_mpi_init_devices("eth0")
+
+    remote = a5_sys_class / "remote"
+    _add_interface(remote, "ipourma0")
+    _add_interface(remote, "eth2")
+    monkeypatch.setattr(runtime_mod, "_SYS_CLASS", remote)
+    _check_mpi_init_devices("eth2")
+
+
+def test_failed_mpi_init_does_not_export_controller_devices(a5_sys_class, monkeypatch):
+    _add_interface(a5_sys_class, "eth1")
+
+    def init_thread(*, required):
+        assert os.environ.get("UCX_NET_DEVICES") == "eth1"
+        raise RuntimeError("MPI init failed")
+
+    mpi = Mock(Init_thread=init_thread)
+    mpi.Is_initialized.return_value = False
+    monkeypatch.setattr(worker_launch_mod, "_mpi", None)
+    with pytest.raises(RuntimeError, match="MPI init failed"):
+        worker_launch_mod._init_singleton_mpi(mpi, "a5")
+    assert "UCX_NET_DEVICES" not in os.environ
 
 
 def test_topology_requires_dense_rank_and_worker_mapping():
@@ -196,6 +478,20 @@ def test_l4_expansion_keeps_cpu_only_child_workers_in_mpi(controller_subworkers)
     assert [spec.role for spec in topology.children_of(0)] == ["L3"] + ["SUB"] * (controller_subworkers or 0)
 
 
+def test_cpu_only_l3_rejects_subworker_count_alongside_expanded_subworker_ranks():
+    data = _topology_dict()
+    parent = data["executor_ranks"][0]
+    parent.update(device_ids=[], subworker_ids=[0], subworker_ips=["192.0.2.20"])
+    data["executor_ranks"] = [parent]
+    expanded, _ = expand_l4_mpi_topology(data)
+    topology = MpiDirectTopology.from_dict(expanded)
+    assert [child.subworker_id for child in topology.children_of(1)] == [0]
+
+    expanded["executor_ranks"][0]["num_sub_workers"] = 2
+    with pytest.raises(ValueError, match="num_sub_workers"):
+        MpiDirectTopology.from_dict(expanded)
+
+
 def test_standalone_l3_keeps_all_l2_placements_in_mpi():
     from simpler.mpi_direct_topology import build_l3_mpi_topology  # noqa: PLC0415
 
@@ -215,27 +511,70 @@ def test_standalone_l3_keeps_all_l2_placements_in_mpi():
         assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
 
 
-def test_subworker_rank_follows_its_parent_without_renumbering_devices():
-    from simpler.mpi_direct_topology import build_l4_mpi_topology  # noqa: PLC0415
-
+@pytest.mark.parametrize("platform", ["a2a3", "a5", "a5sim"])
+def test_subworker_rank_follows_its_parent_without_renumbering_devices(platform):
     topology = build_l4_mpi_topology(
         {
             "controller_host": "192.0.2.1",
             "children": [
-                {"host": "192.0.2.2", "device_ids": [5, 4], "device_ips": [None, "192.0.2.1"], "num_sub_workers": 1}
+                {
+                    "host": "192.0.2.2",
+                    "platform": platform,
+                    "device_ids": [5, 4],
+                    "device_ips": [None, "192.0.2.1"],
+                    "num_sub_workers": 1,
+                }
             ],
         },
         num_sub_workers=1,
     )
     parsed = MpiDirectTopology.from_dict(topology)
     child, root_cpu = parsed.children_of(0)
+    assert parsed.controller_platform == root_cpu.platform == platform
     assert (root_cpu.role, root_cpu.host) == ("SUB", "192.0.2.1")
     assert parsed.device_members(child) == ((5, "192.0.2.2", 0), (4, "192.0.2.1", 1))
+    # Locality is relative to the nested L3, even when the second L2 is on the L4 host.
+    assert [parsed.supports_host_map(spec) for spec in parsed.children_of(child.rank)] == [
+        platform == "a2a3",
+        False,
+        False,
+    ]
+    assert not parsed.supports_host_map(replace(parsed.children_of(child.rank)[0], runtime="host_build_graph"))
     nested_cpu = parsed.children_of(child.rank)[2]
+    assert nested_cpu.platform == platform
     assert (nested_cpu.role, nested_cpu.host) == ("SUB", child.host)
-    topology["executor_ranks"][root_cpu.rank - 1]["host"] = child.host
-    with pytest.raises(ValueError, match="must share its .*parent's host"):
-        MpiDirectTopology.from_dict(topology, require_grouped_hosts=False)
+
+
+def test_nested_subworker_placement_is_relative_to_l3_and_preserves_child_ids():
+    root, peer = "192.0.2.1", "192.0.2.2"
+    data = build_l4_mpi_topology(
+        {
+            "controller_host": root,
+            "children": [
+                {
+                    "host": peer,
+                    "device_ids": [4],
+                    "subworker_ids": [15, 0, 8],
+                    "subworker_ips": [None, root, "127.0.0.1"],
+                },
+                {"subworker_ids": [15], "subworker_ips": [peer]},
+            ],
+        },
+        platform="a2a3sim",
+    )
+    topology = MpiDirectTopology.from_dict(data)
+    first, second = topology.children_of(0)
+    assert [s.subworker_id for s in topology.children_of(first.rank)] == [None, 15, 0, 8]
+    assert [s.subworker_id for s in topology.children_of(second.rank)] == [15]
+    assert [(s.worker_id, s.role, s.host) for s in topology.children_of(first.rank)] == [
+        (0, "L2", peer),
+        (1, "SUB", peer),
+        (2, "SUB", root),
+        (3, "SUB", peer),
+    ]
+    assert [(s.worker_id, s.host) for s in topology.children_of(second.rank)] == [(0, peer)]
+    assert topology.hosts == (root,) * 3 + (peer,) * 5
+    assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
 
 
 def test_l4_topology_resolves_nested_l2_by_parent_instead_of_host():
@@ -274,13 +613,14 @@ def test_l4_expansion_preserves_ordered_device_placements_and_bootstrap_rank_map
     assert expand_l4_mpi_topology(expanded)[0] == expanded
 
 
-@pytest.mark.parametrize("device_ips", [None, ["192.0.2.20"]])
-def test_explicit_l2_rank_rejects_device_ips(device_ips):
+@pytest.mark.parametrize("field", ["device_ips", "subworker_ips", "subworker_ids"])
+@pytest.mark.parametrize("ips", [None, ["192.0.2.20"]])
+def test_explicit_l2_rank_rejects_placement_lists(field, ips):
     expanded, _ = expand_l4_mpi_topology(_topology_dict())
     l2 = next(spec for spec in expanded["executor_ranks"] if spec["level"] == 2)
-    l2["device_ips"] = device_ips
+    l2[field] = ips
 
-    with pytest.raises(ValueError, match=rf"rank {l2['rank']}.*device_ips.*Use host"):
+    with pytest.raises(ValueError, match=rf"rank {l2['rank']}.*{field}.*Use host"):
         MpiDirectTopology.from_dict(expanded)
 
 
@@ -364,6 +704,42 @@ def test_runtime_manifest_round_trip_binds_one_session(health_timeout):
     assert loaded.executor_for_rank(2).worker_id == 1
     assert loaded.executor_for_rank(1).global_device_ranks == (0,)
     assert loaded.executor_for_rank(2).global_device_ranks == (1,)
+
+
+def test_owned_launch_snapshots_capacities_in_device_ranks_only():
+    launch = worker_launch_mod._WorkerMpiLaunch({"device_ids": [0, 1]}, "127.0.0.1", subworkers=[(0, None)])
+    try:
+        env = RuntimeEnv(ring_task_window=64, ring_heap=[1024, 2048, 4096, 8192])
+        launch.set_runtime_env(env)
+        env.ring_task_window = 128
+        topology = MpiDirectTopology.from_dict(launch._deployment)
+        assert topology == launch.topology
+        loaded, _ = load_runtime_manifest_data(json.loads(json.dumps(topology.runtime_manifest(27))))
+        owners = [spec for spec in loaded.executors if spec.device_ids]
+        assert len(owners) == 2
+        for owner in owners:
+            assert owner.runtime_env is not None
+            assert owner.runtime_env.ring_task_window == (64,) * 4
+            assert owner.runtime_env.ring_heap == (1024, 2048, 4096, 8192)
+        assert [spec.runtime_env for spec in loaded.executors if spec.level == 0] == [None]
+    finally:
+        launch.close(startup_abort=True)
+
+
+def test_direct_controller_cannot_override_launched_chip_capacities():
+    deployment, _ = expand_l4_mpi_topology(_topology_dict())
+    worker = Worker(level=4)
+    worker._configure_mpi_direct(MpiDirectTopology.from_dict(deployment), 1, Mock())
+    with pytest.raises(ValueError, match="set runtime_env in executor_ranks"):
+        worker.init(runtime_env=RuntimeEnv(ring_task_window=64))
+    assert worker._lifecycle is _Lifecycle.NEW
+
+
+def test_direct_manifest_rejects_invalid_runtime_capacities():
+    data = _topology_dict()
+    data["executor_ranks"][0]["runtime_env"] = {"ring_task_window": 3}
+    with pytest.raises(ValueError, match="ring_task_window"):
+        MpiDirectTopology.from_dict(data)
 
 
 def test_runtime_manifest_can_be_consumed_without_a_shared_file():
@@ -740,16 +1116,147 @@ def test_worker_registers_external_targets_without_starting_mpi(monkeypatch):
         ]
         domain = worker._domain_config((0, 1, 2), 4096, (), True)
         assert [(device, rank) for _, _, device, rank, _, _ in domain.topology[1]] == [(4, 7), (4, 9), (5, 11)]
+        assert not worker._domain_config((1, 0), 4096, (), False).retain_after_run
+        assert worker._native_comm_workers() == {0: 4, 2: 5}
+        for options in ({"memory_source": AddressSpace.HOST}, {"workspace_engines": ("rdma",)}):
+            assert worker._domain_config((2, 0), 4096, (), True, **options).members == (2, 0)
+            with pytest.raises(ValueError, match="on the L3 host"):
+                worker._domain_config((0, 1), 4096, (), True, **options)
     finally:
         worker.close()
     launch.assert_not_called()
+
+
+def test_mpi_fabric_scenes_reject_a2_before_worker_start(monkeypatch):
+    from examples.workers.l3.allreduce import test_allreduce as allreduce  # noqa: PLC0415
+    from tests.st.worker.comm_domain import fabric  # noqa: PLC0415
+    from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify_remote_l2 as scene  # noqa: PLC0415
+
+    monkeypatch.setattr(allreduce, "run", Mock(side_effect=AssertionError("ran Fabric on A2")))
+    monkeypatch.setattr(scene, "Worker", Mock(side_effect=AssertionError("started a Fabric worker on A2")))
+    monkeypatch.setattr(fabric, "require_a3_fabric", lambda _: pytest.skip("A2"))
+    with pytest.raises(pytest.skip.Exception, match="A2"):
+        allreduce.test_allreduce("a2a3", [4, 5], "mpi", Mock())
+    with pytest.raises(pytest.skip.Exception, match="A2"):
+        scene.test_deferred_notify_producer_failure("a2a3", [4, 5], None, monkeypatch, None, Mock(), False)
+
+
+def test_native_domain_context_checks_target_and_revokes_on_release(monkeypatch):
+    from simpler import worker as worker_mod  # noqa: PLC0415
+
+    def release(_chip, _name, _base, *, revoke):
+        revoke(7)
+        return None, None
+
+    monkeypatch.setattr(worker_mod, "_allocate_native_windows", lambda *_: (7, 1, 1234, ()))
+    monkeypatch.setattr(worker_mod, "_release_native_windows", release)
+    with Worker(level=2, device_id=0) as chip, monkeypatch.context() as patch:
+        patch.setattr(chip, "_chip_worker", Mock())
+        binding = SimpleNamespace(owner_instance_id=b"owner-id", domain_id=7, generation=1, domain_rank=1)
+        payload = worker_mod._MPI_DOMAIN_REQUEST.pack(binding.owner_instance_id, b"request", b"reply")
+        revoke = Mock()
+        chip._mpi_native_domain_control(wire.ControlName.ALLOC_CHIP_DOMAIN, payload, Mock(), revoke)
+        assert chip._resolve_domain_context_scalar(binding, 0) == 1234
+        binding.domain_rank = 0
+        with pytest.raises(ValueError, match="rank does not belong"):
+            chip._resolve_domain_context_scalar(binding, 0)
+        chip._mpi_native_domain_control(wire.ControlName.RELEASE_CHIP_DOMAIN, b"release", Mock(), revoke)
+        revoke.assert_called_once_with(7, 1)
+        binding.domain_rank = 1
+        with pytest.raises(ValueError, match="no committed grant"):
+            chip._resolve_domain_context_scalar(binding, 0)
+
+
+def test_allreduce_golden_rejects_one_nan():
+    import torch  # noqa: PLC0415
+
+    from examples.workers.l3.allreduce import main as demo  # noqa: PLC0415
+
+    outputs = [torch.tensor(demo.expected_output(2)) for _ in range(2)]
+    assert demo.check_outputs(outputs)
+    outputs[1][0] = torch.nan
+    assert not demo.check_outputs(outputs)
+
+
+def test_native_mpi_domain_checks_per_rank_reply_capacity_before_allocation():
+    buffers = [CommBufferSpec(f"b{i}", "uint8", 64, 64) for i in range(4097)]
+    size = len(buffers) * 64
+    with Worker(level=3, device_ids=[0, 1], l2_transport="mpi") as worker:
+        config = worker._domain_config((1, 0), size, buffers[:-1], True, memory_source=AddressSpace.HOST)
+        assert len(config.buffers) == 4096
+        with pytest.raises(ValueError, match="4096"):
+            worker._domain_config((1, 0), size, buffers, True, memory_source=AddressSpace.HOST)
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5", "a5sim"])
+def test_standalone_subworker_placement_preserves_ids_across_host_groups(platform):
+    local, peer = "192.0.2.10", "192.0.2.20"
+    with Worker(
+        level=3,
+        platform=platform,
+        controller_host=local,
+        device_ids=[4, 4],
+        device_ips=[peer, None],
+        subworker_ids=[15, 0, 8],
+        subworker_ips=[peer, None, "127.0.0.1"],
+    ) as worker:
+        assert worker._mpi_direct_session is not None
+        topology = worker._mpi_direct_session.topology
+        assert [(s.worker_id, s.role, s.host) for s in topology.children_of(0)] == [
+            (0, "L2", peer),
+            (1, "L2", local),
+            (2, "SUB", peer),
+            (3, "SUB", local),
+            (4, "SUB", local),
+        ]
+        assert topology.hosts == (local,) * 4 + (peer,) * 2
+        assert [s.subworker_id for s in topology.children_of(0) if s.level == 0] == [15, 0, 8]
+        assert all(s.platform == platform for s in topology.executors)
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5", "a5sim"])
+def test_l4_explicit_subworker_ids_can_overlap_compute_and_nested_ids(platform):
+    root, peer = "192.0.2.10", "192.0.2.20"
+    child = {"host": peer, "device_ids": [4], "subworker_ids": [0], "subworker_ips": [root]}
+    with Worker(
+        level=4,
+        platform=platform,
+        deployment={"controller_host": root, "children": [child]},
+        subworker_ids=[15, 0],
+        subworker_ips=[peer, None],
+    ) as worker:
+        assert worker._mpi_direct_session is not None
+        topology = worker._mpi_direct_session.topology
+        l3, remote, local = topology.children_of(0)
+        assert (l3.worker_id, remote.subworker_id, local.subworker_id) == (0, 15, 0)
+        assert (remote.host, local.host) == (peer, root)
+        assert topology.children_of(l3.rank)[1].subworker_id == 0
+        assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
+        ledger = MpiDirectCleanupLedger(topology, "job", 27).snapshot()
+        assert ledger[local.rank].worker_id == ledger[l3.rank].worker_id == 0
+        assert ledger[remote.rank].worker_id == 15
+
+
+@pytest.mark.parametrize("bad_id", [None, 15, -1, False])
+def test_manifest_rejects_incomplete_duplicate_or_invalid_subworker_ids(bad_id):
+    with Worker(level=3, subworker_ids=[15, 8], subworker_ips=[None, None]) as worker:
+        assert worker._mpi_direct_session is not None
+        manifest = worker._mpi_direct_session.topology.runtime_manifest(27)
+    manifest["executor_ranks"][1]["subworker_id"] = bad_id
+    with pytest.raises(ValueError, match="subworker_id"):
+        load_runtime_manifest_data(manifest)
 
 
 def test_worker_resolves_controller_and_validates_normalized_placement(monkeypatch):
     peer = "192.0.2.20"
     local = "192.0.2.10"
     monkeypatch.setattr(worker_launch_mod, "_source_address", lambda _: local)
-    assert worker_launch_mod._resolve_device_placement([4], [peer], None) == (local, [(peer, 4)])
+    with Worker(level=3, device_ids=[4], device_ips=[peer]) as worker:
+        assert worker._mpi_direct_session is not None
+        assert worker._mpi_direct_session.topology.hosts == (local, peer)
+    with Worker(level=3, subworker_ids=[8, 3], subworker_ips=[peer, local]) as worker:
+        assert worker._mpi_direct_session is not None
+        assert worker._mpi_direct_session.topology.hosts == (local, local, peer)
     with pytest.raises(ValueError, match="same length"):
         Worker(level=3, device_ids=[4], device_ips=[None, peer])
     with pytest.raises(ValueError, match="host/device pair"):
@@ -760,22 +1267,126 @@ def test_worker_resolves_controller_and_validates_normalized_placement(monkeypat
         Worker(level=3, controller_host=local, device_ids=[4, 5], global_device_ranks=[7, 7])
 
 
+@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim"])
+@pytest.mark.parametrize("transport", [None, "mailbox"])
+def test_standalone_hbg_defaults_to_mpi_unless_mailbox_is_requested(platform, transport):
+    options = {} if transport is None else {"l2_transport": transport}
+    with Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=[0], **options) as worker:
+        assert worker._use_default_l3_mpi is (transport is None)
+        assert worker._owned_mpi_launch is None
+
+
+@pytest.mark.parametrize(
+    ("entry", "mount", "limit", "usage"),
+    [
+        ("0::", "", "memory.max", "memory.current"),
+        ("7:cpu,memory:", "memory/", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+    ],
+)
+def test_mpi_staging_respects_nested_memory_controller(monkeypatch, entry, mount, limit, usage):
+    from simpler import remote_l3_limits as limits  # noqa: PLC0415
+
+    mib = 1024 * 1024
+    root = f"/sys/fs/cgroup/{mount}"
+    files = {
+        "/proc/meminfo": "MemAvailable: 67108864 kB",
+        "/proc/self/cgroup": f"4:pids:/other\n{entry}/job/rank",
+        root + limit: "max",
+        root + "job/" + limit: str(200 * mib),
+        root + "job/" + usage: str(100 * mib),
+        root + "job/rank/" + limit: str(160 * mib),
+        root + "job/rank/" + usage: str(20 * mib),
+    }
+
+    def read(path):
+        try:
+            return files[path.as_posix()]
+        except KeyError as exc:
+            raise FileNotFoundError from exc
+
+    with monkeypatch.context() as patch:
+        patch.setattr(limits.Path, "read_text", read)
+        assert limits.mpi_staging_limit(1, limits.MAX_FRAME_BYTES) == 6
+        files[root + "job/rank/" + usage] = str(110 * mib)
+        assert limits.mpi_staging_limit(1, limits.MAX_FRAME_BYTES) == 3
+
+
+def test_mpi_staging_grant_accounts_for_local_ranks_shared_memory_and_receipts(monkeypatch):
+    from simpler import remote_l3_limits as limits  # noqa: PLC0415
+
+    budget = limits.MAX_FRAME_BYTES
+    monkeypatch.setattr(limits, "_available_host_bytes", lambda: 16 * budget)
+    shm = SimpleNamespace(f_bavail=7, f_frsize=budget)
+    monkeypatch.setattr(limits.os, "statvfs", lambda _path: shm, raising=False)
+    assert limits.mpi_staging_limit(2, budget) == 8
+    assert limits.mpi_staging_limit(2, budget, executor=True) == 3
+    assert limits.mpi_staging_limit(2, 2 * (limits.FRAME_HEADER_BYTES + 1)) == 2
+    shm.f_bavail = 1
+    assert limits.mpi_staging_limit(2, budget, executor=True) == 1
+
+
+@pytest.mark.parametrize("ips", ["192.0.2.1", [], [None, None], [1], ["invalid"], ["::1"]])
+@pytest.mark.parametrize("nested", [False, True])
+def test_l3_subworker_placement_requires_one_ipv4_or_none_per_worker(ips, nested):
+    placement = {"subworker_ids": [8], "subworker_ips": ips}
+    with pytest.raises(ValueError, match="subworker_ips"):
+        if nested:
+            Worker(level=4, deployment={"children": [placement]})
+        else:
+            Worker(level=3, **placement)
+
+
+@pytest.mark.parametrize("ids", [[], [-1], [True], [1.5], [0, 0], "1", 1])
+@pytest.mark.parametrize("nested", [False, True])
+def test_invalid_explicit_subworker_ids_are_rejected_before_launch(ids, nested):
+    with pytest.raises(ValueError, match="subworker_ids"):
+        if nested:
+            Worker(level=4, deployment={"children": [{"device_ids": [0], "subworker_ids": ids}]})
+        else:
+            Worker(level=3, subworker_ids=ids)
+
+
+def test_subworker_placement_requires_one_declaration_per_parent():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        Worker(level=3, num_sub_workers=0, subworker_ids=[7])
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        Worker(level=4, deployment={"children": [{"num_sub_workers": 1, "subworker_ids": [7]}]})
+    with pytest.raises(ValueError, match="subworker_ids"):
+        Worker(level=3, num_sub_workers=1, subworker_ips=[None])
+    with pytest.raises(ValueError, match="subworker_ids"):
+        Worker(level=4, deployment={"children": [{"device_ids": [0]}, {"role": "subworker"}]}, subworker_ids=[7])
+    with pytest.raises(ValueError, match="deployment"):
+        Worker(level=4, subworker_ids=[7], subworker_ips=[None])
+    with pytest.raises(ValueError, match="mailbox"):
+        Worker(level=3, subworker_ids=[7], subworker_ips=[None], l2_transport="mailbox")
+    with pytest.raises(ValueError, match="L3 or L4"):
+        Worker(level=2, subworker_ids=[0])
+
+
+def test_subworker_and_device_routes_must_agree_on_controller(monkeypatch):
+    probe = Mock()
+    probe.getsockname.side_effect = [("192.0.2.1", 1000), ("192.0.2.2", 1001)]
+    monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
+    with pytest.raises(ValueError, match="different local addresses"):
+        Worker(level=3, device_ids=[1], device_ips=["192.0.2.10"], subworker_ids=[3], subworker_ips=["192.0.2.20"])
+    probe.connect.side_effect = OSError("no route to host")
+    with pytest.raises(ValueError, match="cannot select a route"):
+        Worker(level=3, subworker_ids=[3], subworker_ips=["192.0.2.30"])
+
+
 def test_default_l3_rejects_unsupported_mpi_pipeline_depth_before_startup(monkeypatch):
     launch = Mock(side_effect=AssertionError("MPI launch should not be constructed"))
     monkeypatch.setattr("simpler.worker._WorkerMpiLaunch", launch)
-    worker = Worker(level=3, device_ids=[0], pipeline_depth=3)
-    try:
-        with pytest.raises(ValueError, match="Direct MPI supports pipeline_depth up to 2"):
-            worker.init()
-        launch.assert_not_called()
-    finally:
-        worker.close()
+    with pytest.raises(TypeError, match=r"Worker.pipeline_depth was removed"):
+        Worker(level=3, device_ids=[0], pipeline_depth=3)
+    launch.assert_not_called()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="automatic MPI launch requires Linux")
 @pytest.mark.parametrize("cpu_only", [False, True])
 def test_worker_init_rejects_open_mpi_before_starting_executors(monkeypatch, cpu_only):
     mpi = SimpleNamespace(get_vendor=lambda: ("Open MPI", (5, 0, 0)))
+    monkeypatch.setattr(worker_launch_mod, "_mpi", None)
     monkeypatch.setattr(worker_launch_mod, "_import_mpi", lambda: mpi)
 
     def reject_spawn(*args, **kwargs):
@@ -850,6 +1461,74 @@ def test_standalone_worker_forwards_rank_python_to_supervisor(monkeypatch):
     finally:
         launch._proc = None
         worker.close()
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_tmr_keeps_mailbox_by_default(platform):
+    with Worker(level=3, platform=platform, device_ids=[0]) as worker:
+        assert not worker._use_default_l3_mpi
+        assert worker._owned_mpi_launch is None
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_mpi_subworkers_keep_parent_platform_and_placement(platform):
+    local, peer = "192.0.2.10", "192.0.2.20"
+    deployment = {
+        "controller_host": local,
+        "children": [
+            {"host": peer, "device_ids": [0], "subworker_ids": [0, 1], "subworker_ips": [None, local]},
+            {"role": "subworker", "host": peer},
+        ],
+    }
+    with Worker(level=4, platform=platform, deployment=deployment, num_sub_workers=1) as worker:
+        assert worker._mpi_direct_session is not None
+        topology = worker._mpi_direct_session.topology
+
+    l3, remote, automatic = topology.children_of(0)
+    device, first, second = topology.children_of(l3.rank)
+    assert (l3.worker_id, device.worker_id) == (0, 0)
+    assert [(s.public_worker_id, s.host) for s in (remote, automatic)] == [(1, peer), (2, local)]
+    assert [(s.public_worker_id, s.host) for s in (first, second)] == [(0, peer), (1, local)]
+    for spec in (remote, automatic, first, second):
+        assert (spec.role, spec.platform, spec.runtime) == ("SUB", platform, "python")
+    assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
+    with Worker(
+        level=3,
+        platform=platform,
+        controller_host="192.0.2.10",
+        num_sub_workers=2,
+        device_ids=[4, 4, 5],
+        device_ips=[None, "192.0.2.20", None],
+    ) as worker:
+        specs = worker._mpi_direct_worker_specs
+        assert [(s.worker_id, s.host, s.device_ids) for s in specs] == [
+            (0, "192.0.2.10", (4,)),
+            (1, "192.0.2.20", (4,)),
+            (2, "192.0.2.10", (5,)),
+        ]
+        assert all(s.platform == platform and s.comm_profile == "sim" for s in specs)
+        assert [(s.worker_id, s.host, s.platform) for s in worker._mpi_subworker_specs] == [
+            (3, "192.0.2.10", platform),
+            (4, "192.0.2.10", platform),
+        ]
+
+
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"),
+        ({"runtime": "host_build_graph", "num_sub_workers": 1}, "tensormap_and_ringbuffer"),
+        ({"comm_profile": "a3-fabric-v1"}, "comm_profile"),
+    ],
+)
+def test_a5_mpi_rejects_unsupported_options_before_launch(platform, options, message):
+    with pytest.raises(ValueError, match=message):
+        Worker(level=3, platform=platform, device_ids=[0], l2_transport="mpi", **options)
 
 
 def test_l2_submission_requests_pending_cancel_before_launch(monkeypatch):
@@ -1219,6 +1898,13 @@ def test_progress_drain_timeout_exits_without_concurrent_mpi_abort(monkeypatch):
     world.Abort.assert_not_called()
 
 
+def test_subworker_rejects_oversized_inline_input_before_calling_python():
+    size = wire.MAX_INLINE_PAYLOAD_BYTES + 1
+    args = wire.RemoteTaskArgsWire((), (), (), bytes(size))
+    with pytest.raises(ValueError, match="SubWorker Host tensor staging"):
+        runtime_mod._execute_subworker_task(lambda _: pytest.fail("oversized input reached callback"), args)
+
+
 def _update_subworker_host_views(args):
     first, second, output, overlap = args
     assert overlap.buffer.readonly
@@ -1240,7 +1926,7 @@ def _forward_subworker_args(orch, args, _config):
     digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4)).hex()
     child = TaskArgs()
     child.add_tensor(args.tensor(0), TensorArgType.INOUT)
-    orch.submit_sub(get_inner_handle(digest), child)
+    orch.submit_sub(get_inner_handle(digest), child, worker=15)
 
 
 def _increment_subworker_host_value(args):
@@ -1248,14 +1934,14 @@ def _increment_subworker_host_value(args):
     struct.pack_into("<q", args[0].buffer, 0, value + 2)
 
 
-def _subworker_host_copy_case(*, nested):
+def _subworker_host_copy_case(*, nested, platform):
     config = (
-        {"level": 4, "deployment": {"children": [{"num_sub_workers": 1}]}}
+        {"level": 4, "deployment": {"children": [{"subworker_ids": [15], "subworker_ips": [None]}]}}
         if nested
-        else {"level": 3, "platform": "a2a3sim", "l2_transport": "mpi"}
+        else {"level": 3, "l2_transport": "mpi"}
     )
-    with Worker(num_sub_workers=1, **config) as worker:
-        update = worker.register(_update_subworker_host_views)
+    with Worker(platform=platform, subworker_ids=[0], subworker_ips=[None], **config) as worker:
+        update = worker.register(_update_subworker_host_views, workers=[0])
         if nested:
             increment = worker.register(_increment_subworker_host_value)
             forward = worker.register(RemoteCallable("test_mpi_direct:_forward_subworker_args"), workers=[0])
@@ -1303,24 +1989,79 @@ def _subworker_host_copy_case(*, nested):
             worker.release_buffer(host)
 
 
-@pytest.mark.parametrize("nested", [False, True], ids=["l3", "l4"])
-def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested):
-    from simpler.mpi_direct_supervisor import _detect_launcher_family  # noqa: PLC0415
+def _a5_subworker_pool_case(directory):
+    root = Path(directory)
+    gate, entered = root / "gate", root / "entered"
+    os.mkfifo(gate)
+    os.mkfifo(entered)
+    with (
+        Worker(level=3, platform="a5sim", num_sub_workers=2, l2_transport="mpi") as worker,
+        os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
+        os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
+    ):
+        handle = worker.register(transfer)
+        worker.init()
 
-    launcher = shutil.which("mpiexec") or shutil.which("mpirun")
-    if not sys.platform.startswith("linux") or launcher is None or _detect_launcher_family(launcher) != "mpich":
-        pytest.skip("automatic Direct MPI requires Linux and MPICH")
-    pytest.importorskip("mpi4py")
-    if not hasattr(pytest.importorskip("_task_interface"), "_MpiDirectProgress"):
-        pytest.skip("native Direct MPI is unavailable")
+        def graph(orch, _args, _config):
+            blocked, fast = TaskCompletion(), TaskCompletion()
+            slow_args = dict(result=str(root / "slow"), value=3, gate=str(gate), entered=str(entered))
+            orch.submit_sub(handle, task_args(slow_args), completion=blocked)
+            try:
+                assert select.select([started], [], [], 5)[0] and started.read(1) == b"x"
+                orch.submit_sub(handle, task_args(dict(result=str(root / "fast"), value=7)), completion=fast)
+                assert fast.wait(5)
+                assert not blocked.done
+            finally:
+                release.write(b"x")
+            assert blocked.wait(5)
+
+        worker.run(graph)
+        assert (root / "fast").read_text() == "7"
+        assert (root / "slow").read_text() == "3"
+
+
+def _exit_after_subworker_update(args):
+    struct.pack_into("<q", args[0].buffer, 0, 99)
+    print("SubWorker exiting after private update", flush=True)
+    os._exit(31)
+
+
+def _subworker_disconnect_case():
+    worker = Worker(
+        level=3, platform="a2a3sim", subworker_ids=[8, 3], subworker_ips=[None, "127.0.0.1"], remote_session_timeout_s=5
+    )
+    disconnected = False
+    try:
+        target = worker.register(_exit_after_subworker_update, workers=[3])
+        worker.init()
+        host = worker.create_buffer(8)
+        try:
+            with host.host_view() as data:
+                struct.pack_into("<q", data, 0, 41)
+            args = TaskArgs()
+            args.add_tensor(host.tensor((1,), DataType.INT64), TensorArgType.INOUT)
+            with pytest.raises(RuntimeError):
+                worker.run(lambda orch, _args, _cfg: orch.submit_sub(target, args, worker=3))
+            disconnected = True
+            with host.host_view() as data:
+                assert struct.unpack_from("<q", data) == (41,)
+        finally:
+            worker.release_buffer(host)
+    finally:
+        if disconnected:
+            with pytest.raises(RuntimeError):
+                worker.close()
+        else:
+            worker.close()
+
+
+def _run_mpi_subworker_case(expression):
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).parent), env.get("PYTHONPATH", "")))
     result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"from test_mpi_direct import _subworker_host_copy_case; _subworker_host_copy_case(nested={nested!r})",
-        ],
+        [sys.executable, "-c", f"import test_mpi_direct; test_mpi_direct.{expression}"],
+        # MPICH can terminate the entire process group when a SubWorker disconnects.
+        start_new_session=True,
         env=env,
         capture_output=True,
         text=True,
@@ -1328,13 +2069,44 @@ def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nes
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout + result.stderr
+
+
+@pytest.mark.direct_mpi
+@pytest.mark.parametrize(
+    ("nested", "platform"),
+    [(False, "a2a3sim"), (False, "a5sim"), (True, "a2a3"), (True, "a5sim")],
+    ids=["l3", "l3-a5sim", "l4", "l4-a5sim"],
+)
+def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, platform, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case(f"_subworker_host_copy_case(nested={nested!r}, platform={platform!r})")
+
+
+@pytest.mark.direct_mpi
+def test_a5_mpi_subworker_pool_dispatches_to_the_idle_rank(tmp_path, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case(f"_a5_subworker_pool_case({str(tmp_path)!r})")
+
+
+@pytest.mark.direct_mpi
+def test_mpi_subworker_disconnect_preserves_host_data_and_reports_unknown_cleanup(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    output = _run_mpi_subworker_case("_subworker_disconnect_case()")
+    assert "SubWorker exiting after private update" in output, output
+    reports = [
+        json.loads(line)["mpi_direct_cleanup"]
+        for line in output.splitlines()
+        if line.startswith('{"mpi_direct_cleanup":')
+    ]
+    assert any(r["role"] == "SUB" and r["worker_id"] == 3 and r["cleanup"] == "unknown" for r in reports), output
 
 
 def test_executor_cleanup_closes_worker_when_channel_close_fails(monkeypatch):
     topology = MpiDirectTopology.from_dict(_topology_dict())
     channel = Mock(close=Mock(side_effect=RuntimeError("heartbeat failed")))
     worker = Mock()
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", lambda *_args, **_kwargs: None)
 
     with pytest.raises(RuntimeError, match="heartbeat failed"):
@@ -1350,7 +2122,7 @@ def test_executor_reports_release_failures_before_returning_nonzero(monkeypatch,
     channel = Mock(shutdown_observed=True)
     reporter = Mock()
     worker = Mock(close=Mock(side_effect=RuntimeError("worker release failed")))
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
 
     def loop(*_args, cleanup_errors, cancellation):
         if loop_release_fails:
@@ -1369,7 +2141,7 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
     channel = Mock(shutdown_observed=False)
     reporter = Mock()
     worker = Mock(close=Mock(side_effect=RuntimeError("release failed")))
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", Mock(side_effect=ValueError("bad frame")))
     with pytest.raises(ValueError, match="bad frame"):
         runtime_mod._run_executor(None, None, topology, 1, topology.executors[0], worker, reporter)
@@ -1407,6 +2179,34 @@ def test_nested_l3_reports_heartbeat_reader_failure_to_external_supervisor(monke
         failure.request.assert_not_called()
     worker.close.assert_called_once()
     reporter.finish.assert_called_once_with([])
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("queued", [False, True])
+def test_l2_checks_queued_cancel_before_first_wait(monkeypatch, staged, queued):
+    from simpler.remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
+
+    spec = MpiDirectTopology.from_dict(_topology_dict()).executors[0]
+    channel = runtime_mod._ExecutorFrameSocket(None, None, spec, 1, 1.0)
+    status = SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG)
+    future = encode_frame(FrameHeader(FrameType.TASK_STAGE, 1, 0, 19), b"future")
+    cancel = encode_frame(FrameHeader(FrameType.PEER_CANCEL, 1, 0, 7), b"")
+    incoming = iter([(status, future)] * int(queued) + [(status, cancel)])
+    monkeypatch.setattr(runtime_mod, "_receive_frame", lambda *_args: next(incoming, None))
+    worker, run, signal = Mock(), Mock(), Mock()
+    worker._submit_cancellable_l2.return_value = run, signal
+    events = []
+    signal.side_effect = lambda: events.append("cancel")
+    run.wait.side_effect = lambda **_kwargs: events.append("wait")
+    options = {"staged_run": (run, signal), "activate": lambda: events.append("activate")} if staged else {}
+    channel.run_l2_task(worker, None, None, None, 7, stage_command=Mock(), **options)
+    if staged:
+        assert events == ["cancel", "activate", "wait"]
+    else:
+        assert worker._submit_cancellable_l2.call_args.kwargs == {"cancel_requested": True}
+        assert events == ["wait"]
+    if queued:
+        assert channel._receive_message() == future
 
 
 def test_heartbeat_failure_requests_cancellation_before_propagating():
@@ -1771,7 +2571,10 @@ def test_health_timeout_is_independent_of_native_command_timeout(
         progress.assert_called_once_with(mpi, world, context._hub, health_timeout, failure=None)
         assert native.add_remote_l3_mpi.call_count == len(topology.executors)
         assert all(call.args[-2:] == (command_timeout, 3) for call in native.add_remote_l3_mpi.call_args_list)
-        assert all(call.kwargs == {"stage_l3_host_buffers": False} for call in native.add_remote_l3_mpi.call_args_list)
+        assert all(
+            call.kwargs == {"local_host": True, "stage_l3_host_buffers": False, "stage_l2_host_none": False}
+            for call in native.add_remote_l3_mpi.call_args_list
+        )
     finally:
         worker._worker = None
         worker.close()
@@ -2048,12 +2851,9 @@ def _inject_rank_cleanup_fault(tmp_path, mode, supervisor_ready, env):
         "executor-command-error",
     ],
 )
-def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
-    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
-    if launcher is None:
-        pytest.skip("mpirun or mpiexec is not on PATH")
-    assert launcher is not None
-    pytest.importorskip("mpi4py")
+@pytest.mark.direct_mpi
+def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode, require_mpi):
+    launcher = require_mpi()
     topology = _topology_dict()
     topology["controller_host"] = "127.0.0.1"
     for spec in topology["executor_ranks"]:
@@ -2148,3 +2948,48 @@ def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
                     os.kill(int(line.split(None, 1)[0]), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [({"role": "subworker", "device_ids": [0]}, "cannot own devices"), ({"role": "unknown"}, "role")],
+)
+def test_direct_mpi_rejects_invalid_host_subworker_placements(changes, message):
+    with pytest.raises(ValueError, match=message):
+        Worker(level=4, deployment={"children": [{"device_ids": [0]}, changes]})
+
+
+def test_cross_host_subworker_ids_follow_compute_and_ignore_mpi_rank_order():
+    with Worker(
+        level=4,
+        platform="a2a3sim",
+        num_sub_workers=1,
+        deployment={
+            "controller_host": "192.0.2.1",
+            "children": [{"host": "192.0.2.2", "device_ids": [0]}, {"role": "subworker", "host": "192.0.2.3"}],
+        },
+    ) as worker:
+        assert worker._mpi_direct_session is not None
+        compute, remote, local = worker._mpi_direct_session.topology.children_of(0)
+        assert [spec.worker_id for spec in (compute, remote, local)] == [0, 1, 2]
+        assert remote.rank > local.rank and remote.host == "192.0.2.3"
+        assert local.platform == remote.platform == compute.platform == "a2a3sim"
+
+
+def test_controller_keeps_transport_available_when_exports_block_close():
+    context = runtime_mod.MpiDirectControllerContext.__new__(runtime_mod.MpiDirectControllerContext)
+    context._closed = False
+    context.topology = MpiDirectTopology.from_dict(_topology_dict())
+    context._cleanup_reporter = None
+    close = Mock(side_effect=[runtime_mod._ExternalExportsActive("exports must retire"), None])
+    context._workers = [Mock(close=close)]
+    context._hub = Mock(all_routes_shutdown=True)
+    context._progress = Mock()
+
+    with pytest.raises(RuntimeError, match="exports must retire"):
+        context.close()
+    context._hub.close.assert_not_called()
+    context._progress.stop.assert_not_called()
+    context.close()
+    context._hub.close.assert_called_once()
+    context._progress.stop.assert_called_once()

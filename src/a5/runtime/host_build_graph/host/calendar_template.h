@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -40,6 +41,20 @@ struct RangeCalendarTemplate {
     std::vector<bool> polls_task_fanins;
     std::vector<CompletionObserver> completion_observers;
     std::vector<bool> exit_barriers;
+    // Producer whose HWTS generation this physical row participates in.
+    struct PartialWave {
+        int32_t prefix{-1};  // Additional generation before this entry.
+        int32_t entry{-1};
+        int32_t exit{-1};
+        // The other core type reached this cut. Consume the local
+        // SSBUF ordinal instead of observing the global counter.
+        int32_t relay_source{-1};
+        uint32_t relay_token{0};
+        // An additional Vector generation follows the cut for this Cube's input.
+        int32_t collect_cube{-1};
+    };
+    std::vector<PartialWave> partial;
+    std::vector<uint32_t> collect_mask;
     std::vector<int32_t> barrier_predecessors;
     std::vector<CalendarBarrierKind> handoffs;
     std::vector<CalendarBarrierKind> entry_kinds;
@@ -69,19 +84,44 @@ bool prepare_ordinary_calendar(
     const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared
 );
 
+struct PreparedRangeTemplate {
+    RangeCalendarTemplate layout;
+    std::vector<CalendarExecutionRow> execution_rows;
+    bool uses_cluster_input_share{false};
+    bool has_join_table{false};
+};
+
+bool prepare_range_template(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedRangeTemplate &prepared
+);
+
+uint32_t append_range_template(RangeCalendarImage &image, const PreparedRangeTemplate &prepared);
+
 inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {
     return (kind == CalendarBarrierKind::CubeToMix && lane != 0) ||
            (kind == CalendarBarrierKind::VectorToMix && lane == 0);
 }
 
+// Process-wide counters incremented on every barrier / paced-wait template plan pass.
+inline std::atomic<uint64_t> &barrier_planning_call_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+inline std::atomic<uint64_t> &paced_wait_planning_call_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+// When requested, report all full event-graph checks during cut planning for this phase.
 bool plan_calendar_barriers(
     const CalendarPhase &phase, const std::vector<std::vector<int32_t>> &ordinary_fanins, RangeCalendarTemplate &table,
-    std::vector<CalendarBarrierKind> &schedule
+    std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks = nullptr
 );
 
 bool emit_template(
     RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
-    RangeCalendarTemplate &result, bool phase_exit_sync = false
+    RangeCalendarTemplate &result
 );
 
 }  // namespace range_calendar_detail

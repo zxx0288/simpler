@@ -94,6 +94,118 @@ struct RegistrationFixture : simpler::test::UrmaQueueFixtureStorage<16> {
 
 }  // namespace
 
+TEST(A5UrmaCompletionKernel, NativeWaitAcceptsOnlySuccessfulEmptyEventsOnALiveSession) {
+    RegistrationFixture f;
+    f.event.handle = 0;
+    f.event.urmaJettyCount = f.event.urmaActiveSlotMask = 0;
+    EXPECT_TRUE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.slab.count, 0u);
+    EXPECT_EQ(f.slab.error_code, SIMPLER_ERROR_NONE);
+    f.event.postFailed = true;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    f.event.postFailed = false;
+    f.event.urmaActiveSlotMask = 1;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    f.event.urmaActiveSlotMask = 0;
+    // A nonempty NoCqe post has a handle but no completion targets.
+    f.event.handle = (uint64_t{1} << 32) | 1;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    f.event.handle = 0;
+    f.session.rt.urma.sessionEpoch = 2;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+}
+
+TEST(A5UrmaCompletionKernel, NativeWaitAcceptsPublishedFinalButRejectsStagedTargets) {
+    using namespace pto::comm;
+    RegistrationFixture f;
+    f.session.cfg.urma.cqePolicy = urma::UrmaCqePolicy::Final;
+    f.session.submitMode = AsyncSubmitMode::DEFER_AND_SUBMIT;
+    f.event.urmaActiveSlotMask = 1;
+    f.event.urmaTargetCqePerJetty[0] = 1;
+    f.event.wait_result = true;
+    f.cq[6].cqConsumer = urma::UrmaCqConsumer::ExternalPoller;
+    f.set_cqe(6, 0, true, 0, 0, 3);
+
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.cq_tail[6], 0u);
+    f.sq[6].bbProducer = 4;
+    f.sq[6].submittedWqeCount = 1;
+    ASSERT_TRUE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.sq_tail[6], 4u);
+    EXPECT_EQ(f.cq_tail[6], 1u);
+}
+
+TEST(A5UrmaCompletionKernel, NativeWaitRetiresDeferredPrefixOnActiveJettyOnly) {
+    RegistrationFixture f;
+    f.session.destRankId = 0;  // The native post selected peer 1 explicitly.
+    f.event.handle = (uint64_t{1} << 32) | 2;
+    f.event.urmaActiveSlotMask = 2;
+    f.event.urmaTargetBbPerJetty[1] = f.event.urmaTargetCqePerJetty[1] = 2;
+    f.cq[7].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    f.set_cqe(7, 0, true);
+    f.set_cqe(7, 1, true);
+    f.sq[7].bbProducer = f.sq[7].submittedWqeCount = 2;
+    f.event.wait_result = true;
+    ASSERT_TRUE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.cq_tail[6], 0u);
+    EXPECT_EQ(f.sq_tail[7], 2u);
+    EXPECT_EQ(f.cq_tail[7], 2u);
+    EXPECT_EQ(f.event.wait_calls, 1u);
+}
+
+TEST(A5UrmaCompletionKernel, NativeWaitRetiresPublishedTargetsAcrossSequenceWrap) {
+    RegistrationFixture f;
+    f.event.handle = (uint64_t{1} << 32) | 1;
+    f.event.urmaActiveSlotMask = 1;
+    f.event.urmaTargetBbPerJetty[0] = f.event.urmaTargetCqePerJetty[0] = 0;
+    f.sq_tail[6] = f.cq_tail[6] = UINT32_MAX;
+    f.cq[6].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    f.set_cqe(6, UINT32_MAX, true);
+    f.event.wait_result = true;
+    ASSERT_TRUE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.sq_tail[6], 0u);
+    EXPECT_EQ(f.cq_tail[6], 0u);
+}
+
+TEST(A5UrmaCompletionKernel, NativeWaitPublishesBothRowsBeforeReportingIsaFailure) {
+    RegistrationFixture f;
+    f.sq[6].bbProducer = 4;
+    f.sq[6].submittedWqeCount = 1;
+    f.sq[7].bbProducer = f.sq[7].submittedWqeCount = 1;
+    f.event.urmaTargetBbPerJetty = {4, 1};
+    f.event.urmaTargetCqePerJetty = {1, 1};
+    f.cq[6].cqConsumer = f.cq[7].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    f.set_cqe(6, 0, true, 0, 0, 3);
+    f.set_cqe(7, 0, true);
+    f.event.wait_result = false;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.sq_tail[6], 4u);
+    EXPECT_EQ(f.cq_tail[6], 1u);
+    EXPECT_EQ(f.sq_tail[7], 1u);
+    EXPECT_EQ(f.cq_tail[7], 1u);
+    EXPECT_EQ(f.event.wait_calls, 1u);
+}
+
+TEST(A5UrmaCompletionKernel, NativeWaitRejectsInvalidSessionAndCqErrorsBeforeIsaWait) {
+    RegistrationFixture f;
+    f.event.handle = (uint64_t{1} << 32) | 1;
+    f.event.urmaActiveSlotMask = 1;
+    f.event.urmaTargetBbPerJetty[0] = f.event.urmaTargetCqePerJetty[0] = 1;
+    f.cq[6].cqConsumer = pto::comm::urma::UrmaCqConsumer::ExternalPoller;
+    f.set_cqe(6, 0, true);
+    f.sq[6].bbProducer = f.sq[6].submittedWqeCount = 1;
+    f.session.rt.urma.sessionEpoch = 2;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    f.session.rt.urma.sessionEpoch = 1;
+    f.event.urmaActiveSlotMask = 5;
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    f.event.urmaActiveSlotMask = 1;
+    f.set_cqe(6, 0, true, 1);
+    EXPECT_FALSE(simpler::urma::wait_native_event(f.ctx, f.session, f.event));
+    EXPECT_EQ(f.cq_tail[6], 0u);
+    EXPECT_EQ(f.event.wait_calls, 0u);
+}
+
 TEST(A5UrmaCompletionKernel, RegistersEveryActualJettyAndIndependentTarget) {
     RegistrationFixture fixture;
 
@@ -109,6 +221,18 @@ TEST(A5UrmaCompletionKernel, RegistersEveryActualJettyAndIndependentTarget) {
     EXPECT_EQ(fixture.event.wait_calls, 0u);
 }
 
+TEST(A5UrmaCompletionKernel, RegistersOnlyActiveSlotsAndRejectsOutOfRangeMask) {
+    RegistrationFixture fixture;
+    fixture.event.urmaActiveSlotMask = 2;
+    ASSERT_TRUE(fixture.register_event());
+    ASSERT_EQ(fixture.slab.count, 1u);
+    EXPECT_EQ(fixture.slab.entries[0].addr, (uint64_t{7} << 32) | 9);
+    EXPECT_EQ(fixture.slab.entries[0].expected_value, 7u);
+    fixture.event.urmaActiveSlotMask = 4;
+    EXPECT_FALSE(fixture.register_event());
+    EXPECT_EQ(fixture.slab.count, 1u);
+}
+
 TEST(A5UrmaCompletionKernel, ZeroHandleWithRealTargetsIsRegistered) {
     RegistrationFixture fixture;
     fixture.session.destRankId = 0;
@@ -118,6 +242,7 @@ TEST(A5UrmaCompletionKernel, ZeroHandleWithRealTargetsIsRegistered) {
     fixture.event.handle = 0;
     fixture.event.urmaJettyBase = 0;
     fixture.event.urmaJettyCount = 1;
+    fixture.event.urmaActiveSlotMask = 1;
     fixture.event.urmaTargetBbPerJetty[0] = 0;
     fixture.event.urmaTargetCqePerJetty[0] = 0;
 
@@ -440,10 +565,6 @@ protected:
     }
     void TearDown() override { active_script = nullptr; }
 
-    uint32_t completions_per_small_request() const {
-        return info.layout == pto::comm::urma::UrmaLayout::PER_PEER ? 1 : 2;
-    }
-
     uint32_t first_row() const { return info.layout == pto::comm::urma::UrmaLayout::PER_PEER ? 6 : 2; }
 
     bool put(AsyncCtx &task, uint8_t *root, uint32_t peer) {
@@ -467,12 +588,12 @@ protected:
         ASSERT_EQ(sq[row].submittedWqeCount, 16u);
         ASSERT_EQ(sq_tail[row], 14u);
         ASSERT_EQ(cq_tail[row], 14u);
-        ASSERT_EQ(slab.count, completions_per_small_request());
+        ASSERT_EQ(slab.count, 1u);
 
         AsyncCtx next = AsyncCtx::make(TaskId::make(0, 99), &next_slab);
         EXPECT_NE(TaskId::to_uint64(next.task_token), TaskId::to_uint64(ctx.task_token));
         ASSERT_TRUE(put(next, workspace(), 1));
-        ASSERT_EQ(next_slab.count, completions_per_small_request());
+        ASSERT_EQ(next_slab.count, 1u);
         EXPECT_EQ(sq_head[row], 17u);
         EXPECT_EQ(sq[row].submittedWqeCount, 17u);
         EXPECT_EQ(sq_tail[row], 14u);
@@ -503,7 +624,7 @@ protected:
 TEST_P(A5UrmaSessionBinding, CrossTaskReusePreservesOutstandingTargetsAcrossWrap) {
     DeferredCompletionSlab next_slab{};
     post_two_unretired_tasks(next_slab);
-    ASSERT_EQ(next_slab.count, completions_per_small_request());
+    ASSERT_EQ(next_slab.count, 1u);
     set_cqe(14, false);
     set_cqe(15, true);
     set_cqe(16, true);
@@ -513,9 +634,7 @@ TEST_P(A5UrmaSessionBinding, CrossTaskReusePreservesOutstandingTargetsAcrossWrap
 
     set_cqe(14, true);
     EXPECT_EQ(poll(next_slab.entries[0]).state, CompletionPollState::READY);
-    if (next_slab.count == 2) EXPECT_EQ(poll(next_slab.entries[1]).state, CompletionPollState::READY);
     EXPECT_EQ(poll(slab.entries[0]).state, CompletionPollState::READY);
-    if (slab.count == 2) EXPECT_EQ(poll(slab.entries[1]).state, CompletionPollState::READY);
     EXPECT_EQ(sq_tail[first_row()], 17u);
     EXPECT_EQ(cq_tail[first_row()], 17u);
     EXPECT_EQ(cq_doorbell[first_row()], 17u);
@@ -526,7 +645,7 @@ TEST_P(A5UrmaSessionBinding, CrossTaskReusePreservesOutstandingTargetsAcrossWrap
 TEST_P(A5UrmaSessionBinding, CrossTaskReuseCannotHideAnOlderRequestError) {
     DeferredCompletionSlab next_slab{};
     post_two_unretired_tasks(next_slab);
-    ASSERT_EQ(next_slab.count, completions_per_small_request());
+    ASSERT_EQ(next_slab.count, 1u);
     set_cqe(14, true);
     set_cqe(15, true, 7);
     set_cqe(16, true);
@@ -545,10 +664,10 @@ TEST_P(A5UrmaSessionBinding, RegistersCompletionForEachRequestedPeer) {
     ASSERT_EQ(script.submissions.size(), 2u);
     EXPECT_EQ(script.submissions[0].peer, 1u);
     EXPECT_EQ(script.submissions[1].peer, 0u);
-    ASSERT_EQ(slab.count, 2 * completions_per_small_request());
+    ASSERT_EQ(slab.count, 2u);
     EXPECT_EQ(slab.entries[0].addr, (static_cast<uint64_t>(first_row()) << 32) | 1);
     const uint32_t posts = info.layout == pto::comm::urma::UrmaLayout::SHARED_POOL ? 2 : 1;
-    EXPECT_EQ(slab.entries[completions_per_small_request()].addr, (uint64_t{2} << 32) | posts);
+    EXPECT_EQ(slab.entries[1].addr, (uint64_t{2} << 32) | posts);
 }
 
 TEST_P(A5UrmaSessionBinding, RejectsMalformedLayoutAndQueueGeometry) {
@@ -892,7 +1011,9 @@ TEST_P(A5UrmaChunkedSubmission, BothQueueTargetsSurviveCounterWrap) {
         ASSERT_EQ(waits.count, 1);
         EXPECT_EQ(waits.entries[0].waiting_completion_count, remaining);
     };
-    expect_pending(3);
+    // The two row-6 targets (bb=0/cqe=0 and bb=1/cqe=1) fold into the later
+    // one at append time, so the entry tracks two conditions instead of three.
+    expect_pending(2);
     for (uint32_t sequence : {UINT32_MAX - 1, UINT32_MAX, 0u})
         set_cqe(6, sequence, true);
     expect_pending(1);
@@ -916,6 +1037,68 @@ TEST_P(A5UrmaChunkedSubmission, BothQueueTargetsSurviveCounterWrap) {
     EXPECT_EQ(sq_tail[7], 0u);
     EXPECT_EQ(cq_tail[7], 0u);
     EXPECT_EQ(waits.count, 0);
+    scheduler->destroy();
+}
+
+TEST_P(A5UrmaChunkedSubmission, FoldKeepsInconsistentBbCqeTarget) {
+    DeviceArena sm_arena, sched_arena;
+    auto scheduler = std::make_unique<SchedulerState>();
+    auto *sm = SharedMemoryHandle::create_and_init_default(sm_arena);
+    ASSERT_NE(sm, nullptr);
+    const auto layout = SchedulerState::reserve_layout(sched_arena);
+    ASSERT_NE(sched_arena.commit(), nullptr);
+    ASSERT_TRUE(scheduler->init_data_from_layout(layout, sched_arena, sm->header));
+    scheduler->wire_arena_pointers(layout, sched_arena);
+    ChipTaskSlotState producer{}, consumer{};
+    TaskPayload payload{};
+    TaskDescriptor consumer_task{};
+    producer.task_state.store(CHIP_TASK_PENDING);
+    producer.active_mask = LaneMask::aiv0();
+    producer.total_required_subtasks = 1;
+    producer.logical_block_num = 1;
+    producer.payload = &payload;
+    TaskPayload consumer_payload{};
+    consumer.payload = &consumer_payload;
+    consumer.task = &consumer_task;
+    consumer.task_state.store(CHIP_TASK_PENDING);
+    consumer.active_mask = LaneMask::aiv0();
+    consumer.logical_block_num = 1;
+    consumer.total_required_subtasks = 1;
+    consumer.fanin_count = 1;
+    consumer.fanin_refcount.store(0);
+    auto &ready = scheduler->ready_queues[static_cast<int32_t>(consumer.active_mask.to_shape())];
+    DepListEntry edge{&consumer, nullptr};
+    producer.fanout_head = &edge;
+    producer.fanout_count = 1;
+    auto &waits = scheduler->async_wait_list;
+    waits.count = 1;
+    auto &entry = waits.entries[0];
+    entry.slot_state = &producer;
+    entry.task_token = ctx.task_token;
+    entry.normal_done = true;
+    constexpr uint64_t row = 6;
+    const uint64_t workspace_addr = reinterpret_cast<uint64_t>(workspace());
+    int32_t error = SIMPLER_ERROR_NONE;
+    // One CQE can advance only one BB, so (bb=2, cqe=1) is inconsistent.
+    ASSERT_TRUE(waits.append_condition_locked(
+        entry, (row << 32) | 2u, workspace_addr, 1, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    // The later (bb=2, cqe=2) must not fold the invalid target away.
+    ASSERT_TRUE(waits.append_condition_locked(
+        entry, (row << 32) | 2u, workspace_addr, 2, ASYNC_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, error
+    ));
+    ASSERT_EQ(entry.condition_count, 2);
+    UrmaQueueFixtureStorage<16>::set_cqe(6, 0, true, 0, 0, 0);
+    UrmaQueueFixtureStorage<16>::set_cqe(6, 1, true, 0, 0, 1);
+    ChipTaskSlotState *releases[1]{};
+    int32_t release_count = 0;
+    const auto result = waits.poll_and_complete<false>(nullptr, scheduler.get(), releases, release_count, 1);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(result.completed, 0);
+    EXPECT_EQ(release_count, 0);
+    EXPECT_EQ(producer.task_state.load(), CHIP_TASK_PENDING);
+    EXPECT_EQ(consumer.fanin_refcount.load(), 0);
+    EXPECT_EQ(ready.pop(), nullptr);
     scheduler->destroy();
 }
 
@@ -1066,12 +1249,11 @@ protected:
         active_script = &script;
         ASSERT_TRUE(BuildAsyncSession<DmaEngine::URMA>(workspace(), 1, bound_session));
         bound_session.rt.urma.nextWqeSeq = 1;
-        event.urmaJettyCount = pto::comm::urma::kUrmaGatherInlineEvent;
+        event.urmaActiveSlotMask = 2;
         event.handle = (uint64_t{1} << 32) | (bound_session.destRankId + 1);
-        event.urmaJettyBase = bound_session.qpIdxBase + 1;
-        event.urmaTargetBbPerJetty[0] = 12;
-        event.urmaTargetCqePerJetty[0] = 10;
-        event.urmaTargetCqe = 11;
+        event.urmaJettyBase = bound_session.qpIdxBase;
+        event.urmaTargetBbPerJetty.fill(12);
+        event.urmaTargetCqePerJetty.fill(11);
         script.events.push_back(event);
     }
 
@@ -1129,7 +1311,7 @@ TEST_P(A5UrmaDescriptorSubmission, PostsWithCallerSessionAndRegistersEndProgress
 }
 
 TEST_P(A5UrmaDescriptorSubmission, BuildsSessionForDescriptorRequest) {
-    script.events[0].urmaJettyBase = 2;
+    script.events[0].urmaActiveSlotMask = 1;
     const auto domain = managed_workspace();
 
     ASSERT_TRUE(submit_with(domain));
@@ -1242,12 +1424,21 @@ TEST_P(A5UrmaDescriptorSubmission, PreservesSessionAfterTensorPostFails) {
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
 
+TEST_P(A5UrmaDescriptorSubmission, RejectsStaleSessionWithoutClaimingANewEpoch) {
+    ++bound_session.rt.urma.sessionEpoch;
+    const auto builds = script.session_builds;
+    EXPECT_FALSE(submit());
+    EXPECT_EQ(script.session_builds, builds);
+    EXPECT_EQ(script.descriptor_session, nullptr);
+    EXPECT_EQ(slab.count, 0u);
+}
+
 TEST_P(A5UrmaDescriptorSubmission, TensorRequestPreservesPendingNativeBatch) {
-    bound_session.rt.urma.batchWqeCount = 1;
+    bound_session.rt.urma.pendingStateMask = 1;
 
     EXPECT_FALSE(submit_tensor(0, 8, &bound_session));
     EXPECT_TRUE(script.submissions.empty());
-    EXPECT_EQ(bound_session.rt.urma.batchWqeCount, 1u);
+    EXPECT_EQ(bound_session.rt.urma.pendingStateMask, 1u);
     EXPECT_EQ(bound_session.qpIdxBase, 2u);
     EXPECT_EQ(bound_session.cfg.urma.qpCount, 2u);
     EXPECT_EQ(bound_session.destRankId, 1u);
@@ -1284,8 +1475,8 @@ TEST_P(A5UrmaDescriptorSubmission, DescriptorPeerOverridesSessionDefault) {
             gather_peer = peer;
             auto &outcome = script.events[0];
             outcome.handle = (uint64_t{1} << 32) | (peer + 1);
-            outcome.urmaJettyBase = 2 + peer;  // The second submission uses the next jetty.
-            const uint32_t row = peer * info.rowsPerPeer + outcome.urmaJettyBase;
+            outcome.urmaActiveSlotMask = 1U << peer;
+            const uint32_t row = peer * info.rowsPerPeer + outcome.urmaJettyBase + peer;
             // Only the descriptor's queue can accept the post.
             sq_head.fill(sq[row].depth);
             sq_head[row] = 0;
@@ -1318,10 +1509,10 @@ TEST_P(A5UrmaDescriptorSubmission, LiveSessionsRegisterCompletionsAgainstTheirOw
     ASSERT_NE(bound_session.contextGm, second.contextGm);
     const auto post = [&](AsyncSession &bound, uint32_t jetty, uint32_t cqe) {
         auto &outcome = script.events[0];
-        outcome.urmaJettyBase = jetty;
-        outcome.urmaTargetCqePerJetty[0] = cqe - 1;
-        outcome.urmaTargetCqe = cqe;
-        outcome.urmaTargetBbPerJetty[0] = cqe;
+        const uint32_t slot = jetty - bound.qpIdxBase;
+        outcome.urmaActiveSlotMask = 1U << slot;
+        outcome.urmaTargetCqePerJetty[slot] = cqe;
+        outcome.urmaTargetBbPerJetty[slot] = cqe;
         return submit_with(bound);
     };
 
@@ -1433,7 +1624,7 @@ TEST_P(A5UrmaDescriptorSubmission, DescriptorRejectsSessionWithDifferentQueueGro
 }
 
 TEST_P(A5UrmaDescriptorSubmission, TensorRejectsSessionWithDifferentQueueGroupWidth) {
-    session_build_result.jetty_count = 1;
+    info.jettiesPerCore = 1;
     EXPECT_FALSE(submit_tensor(1, 8, &bound_session));
     EXPECT_TRUE(script.submissions.empty());
     EXPECT_EQ(slab.count, 0u);

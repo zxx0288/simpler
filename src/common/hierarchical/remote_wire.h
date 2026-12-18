@@ -24,8 +24,8 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-// CallConfig carries the per-subcore Core Swimlane ring size in MiB.
-static constexpr uint32_t PROTOCOL_VERSION = 6;
+// SLR3 v10 carries the outer calendar bucket alongside FD and staged Host views.
+static constexpr uint32_t PROTOCOL_VERSION = 10;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -33,8 +33,15 @@ static constexpr uint32_t MAX_ERROR_BYTES = 4096U;
 static constexpr uint32_t MAX_TENSORS = 4096U;
 static constexpr uint32_t MAX_SCALARS = 4096U;
 static constexpr uint32_t MAX_INLINE_PAYLOAD_BYTES = 1024U * 1024U;
+inline constexpr size_t MAX_STAGE_BYTES = 512ULL * 1024 * 1024;
+inline constexpr size_t STAGE_CHUNK_BYTES = 4ULL * 1024 * 1024;
+// OPEN control errors distinguish a refusal before adoption from rollback by token.
+inline constexpr int32_t OPEN_NOT_ADOPTED = 2;
+inline constexpr int32_t OPEN_ADOPTED = 3;
+inline constexpr uint64_t HOST_STAGED = 1ULL << 8;
+inline constexpr uint64_t HOST_FD = 1ULL << 7;
 inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
-// Optional staged HOST argument metadata for Direct MPI L4 -> L3.
+// Optional staged HOST argument metadata for Direct MPI callbacks and HBG chip tasks.
 inline constexpr uint64_t HOST_INLINE_L3_ARGS = 1ULL << 1;
 inline constexpr unsigned HOST_INLINE_TRANSFER_SHIFT = 2;
 inline constexpr unsigned HOST_INLINE_TAG_SHIFT = 4;
@@ -49,11 +56,15 @@ struct HostStagingRange {
     size_t size{0};
     bool reads{false};
     bool writes{false};
+    bool staged{false};
+    int fd{-1};
 };
 
 // Validate the local views without reading them. The scheduler copies inputs once ready.
-std::vector<HostStagingRange>
-plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false);
+std::vector<HostStagingRange> plan_host_staging(
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none,
+    bool local_host
+);
 
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
 static constexpr uint32_t MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096U;
@@ -71,7 +82,16 @@ enum class FrameType : uint32_t {
     SHUTDOWN = 7,
     CANCEL_TASK = 8,
     PEER_CANCEL = 11,
+    TASK_STAGE = 12,
+    TASK_STAGE_ACK = 13,
+    TASK_LAUNCH = 14,
+    TASK_PREPARE = 15,
+    TASK_PROGRESS = 16,
+    TASK_ACTIVATE = 9,
+    TASK_CANCEL = 10,
 };
+
+enum class StageAck : uint8_t { VALIDATED = 1, PREPARED = 2, CANCELLED = 3, QUEUED = 4 };
 
 enum class ControlName : uint32_t {
     UNREGISTER_CALLABLE = 1,
@@ -96,8 +116,23 @@ enum class ControlName : uint32_t {
     FLUSH_DIAGNOSTICS = 33,
     ALLOC_L2_DEVICE_BUFFER = 34,
     COMMITTED_DEVICE_MEMORY = 35,
+    LEASE_L2_DEVICE_BUFFER = 37,
     MPI_SUB_CONTROL = 38,
+    RETIRE_L3_DEVICE_EXPORT = 39,
+    INIT_CHIP_COMM = 40,
+    ALLOC_CHIP_DOMAIN = 41,
+    RELEASE_CHIP_DOMAIN = 42,
+    OPEN_HOST_STAGE = 43,
+    WRITE_HOST_STAGE = 44,
+    READ_HOST_STAGE = 45,
+    CLOSE_HOST_STAGE = 46,
+    CONNECT_HOST_FD = 47,
+    IMPORT_HOST_FD = 48,
+    RELEASE_HOST_FD = 49,
+    ALLOC_SHARED_L2_DEVICE_BUFFER = 50,
 };
+
+constexpr int32_t DEVICE_LEASE_RETRY = 3;
 
 enum class ReadyState : uint32_t {
     NOT_READY = 0,
@@ -119,6 +154,8 @@ inline constexpr uint32_t FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET;
 inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
 inline constexpr uint64_t FEATURE_TASK_CANCEL = 1ULL << 1;
 inline constexpr uint64_t HELLO_FEATURE_L3_HOST_ARGS = 1ULL << 2;
+inline constexpr uint64_t HELLO_FEATURE_TASK_STAGING = 1ULL << 3;
+inline constexpr unsigned HELLO_PIPELINE_DEPTH_SHIFT = 32;
 
 struct FrameHeader {
     FrameType frame_type{FrameType::HELLO};
@@ -229,8 +266,10 @@ std::vector<uint8_t> encode_task_payload(const TaskPayloadWire &payload);
 TaskPayloadWire decode_task_payload(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_completion(const CompletionPayload &payload);
-CompletionPayload
-decode_completion(const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback = 0);
+CompletionPayload decode_completion(
+    const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback = 0,
+    uint32_t *admissible_sets = nullptr
+);
 
 std::vector<uint8_t> encode_control(const ControlPayload &payload);
 ControlPayload decode_control(const uint8_t *data, size_t size);

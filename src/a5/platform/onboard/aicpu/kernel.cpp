@@ -29,6 +29,7 @@
 #include "aicpu/device_log.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/platform_regs.h"
@@ -40,7 +41,7 @@
 
 // Device timing capture: KernelArgs.device_wall_data_base addresses a fixed
 // header followed by per-thread phase records and an optional task-timing tail.
-// Every surviving simpler_aicpu_exec thread writes its own phase slot with
+// Every surviving simpler_aicpu_exec_abi2 thread writes its own phase slot with
 // plain stores. The final thread publishes whether the tail was used, allowing
 // the host to skip that D2H when no task was tagged.
 
@@ -96,10 +97,6 @@ static void bind_platform_task(KernelArgs *k_args) {
     set_chip_swimlane_recorded_window(
         SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW)
     );
-    static_assert((SIMPLER_DFX_FLAG_L0_SWIMLANE & SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW) == 0);
-    set_l0_swimlane_enabled(
-        SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_L0_SWIMLANE), k_args->run_result_epoch
-    );
     set_platform_pmu_base(k_args->pmu_data_base);
     set_platform_pmu_run_terminal(k_args->pmu_run_terminal_bank);
     set_pmu_enabled(SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_PMU));
@@ -151,21 +148,25 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
 }
 
 // The entry gate calls this once, before any scheduler can dispatch a task.
-struct L0HandoffEntry {
+struct CoreSwimlaneEntry {
     NativeInvocationEntry &invocation;
     const KernelArgs &args;
 
     static int32_t initialize(void *context) {
-        const auto &entry = *static_cast<const L0HandoffEntry *>(context);
+        const auto &entry = *static_cast<const CoreSwimlaneEntry *>(context);
         const int rc = NativeInvocationEntry::initialize(&entry.invocation);
         if (rc != 0) return rc;
-        return handoff_l0_capture(entry.args.l0_handoff_slot, entry.args.run_result_epoch, entry.args.regs);
+        return bind_core_swimlane_execution(entry.args.l0_execution_control);
     }
 };
 
-extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *arg) {
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(void *arg) {
     if (arg == nullptr) return -1;
     auto *args = static_cast<KernelArgs *>(arg);
+    if (args->execution_gate_address != 0 || args->execution_gate_identity != 0 ||
+        args->execution_gate_generation != 0) {
+        return -1;
+    }
     RuntimeLaunchView runtime_view;
     auto *runtime = runtime_view.bind(*args);
     const bool rejected_payload = runtime == nullptr;
@@ -177,7 +178,6 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
     NativeInvocationEntry invocation{
         runtime->get_aicpu_launch_count(),
         args->run_result_data_base,
-        args->run_result_epoch,
         aicpu_begin_native_invocation,
         aicpu_reset_execution_entry,
         aicpu_finish_native_invocation,
@@ -186,13 +186,17 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return restore_calendar_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
         runtime_view.execution_image_bytes(),
-        rejected_payload ? -1 : 0
+        rejected_payload ? -1 : 0,
+        args->dfx_execution_control,
+        args->dfx_recording_key,
+        args->dfx_enabled_features,
+        configure_dfx_execution_aicpu,
+        aicpu_finish_dfx_execution
     };
-    L0HandoffEntry handoff{invocation, *args};
+    CoreSwimlaneEntry core_swimlane{invocation, *args};
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
-        args->l0_handoff_slot ? AicpuEntryGateInitializer{L0HandoffEntry::initialize, &handoff} :
-                                invocation.initializer()
+        AicpuEntryGateInitializer{CoreSwimlaneEntry::initialize, &core_swimlane}
     );
     const int status = invocation.complete(
         entry,
@@ -200,7 +204,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return execute_platform_task(arg, runtime, runtime_view.entry_args());
         },
         [runtime, args] {
-            (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
+            (void)abort_aicore_startup(runtime, args->regs);
         },
         [] {
             return platform_aicpu_affinity_bind_thread(nullptr);

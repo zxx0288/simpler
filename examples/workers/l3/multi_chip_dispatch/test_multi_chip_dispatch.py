@@ -9,21 +9,27 @@
 """Hardware ST for examples/workers/l3/multi_chip_dispatch."""
 
 import ctypes
-import importlib.util
 import os
-import shutil
+import select
 import struct
 import subprocess
 import sys
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
-import _task_interface
 import pytest
-from simpler.mpi_direct_supervisor import _detect_launcher_family
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, _bind_host_log_session_directory
+from simpler.task_interface import (
+    CallConfig,
+    DataType,
+    RuntimeEnv,
+    TaskArgs,
+    TaskCompletion,
+    TensorArgType,
+    _bind_host_log_session_directory,
+)
 from simpler.worker import Worker
 
+from examples.workers.l4.direct_mpi_tasks.main import task_args, transfer
 from simpler_setup import SceneTestLevel, scene_level
 from simpler_setup.torch_interop import make_tensor_arg
 
@@ -135,43 +141,125 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
             os.waitpid(pid, os.WNOHANG)
 
 
-_MPI_DISPATCH_SKIP = "standalone Direct MPI requires Linux, native MPICH and mpi4py"
-
-
-def _require_direct_mpi():
-    mpirun = shutil.which("mpirun")
-    if (
-        sys.platform != "linux"
-        or mpirun is None
-        or not hasattr(_task_interface, "_MpiDirectProgress")
-        or importlib.util.find_spec("mpi4py") is None
-        or _detect_launcher_family(mpirun) != "mpich"
-    ):
-        pytest.skip(_MPI_DISPATCH_SKIP)
-
-
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
-@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_MPI_DISPATCH_SKIP)
+@pytest.mark.direct_mpi
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys):
-    _require_direct_mpi()
+def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys, require_mpi):
+    require_mpi(native=True, default_mpich=True)
     _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys)
 
 
+@pytest.mark.platforms(["a5sim", "a5"])
+@pytest.mark.direct_mpi
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+def test_direct_mpi_two_local_chips(st_platform, st_device_ids, capsys, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys, l2_transport="mpi")
+
+
+@pytest.mark.platforms(["a5sim", "a5"])
+@pytest.mark.direct_mpi
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(1)
+def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_ids, tmp_path, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+
+    def increment(args):
+        value = struct.unpack_from("<q", args[0].buffer)[0]
+        struct.pack_into("<q", args[0].buffer, 0, value + 1)
+        if args.scalar(0):
+            raise ValueError("injected error after private update")
+
+    gate, entered = tmp_path / "gate", tmp_path / "entered"
+    for path in (gate, entered):
+        os.mkfifo(path)
+    with (
+        Worker(
+            level=3,
+            platform=st_platform,
+            device_ids=[int(st_device_ids[0])],
+            subworker_ids=[0, 1],
+            subworker_ips=[None, None],
+        ) as worker,
+        os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
+        os.fdopen(os.open(entered, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as started,
+    ):
+        chip = worker.register(build_chip_callable(st_platform))
+        slow = worker.register(transfer, workers=[0])
+        fast = worker.register(increment, workers=[1])
+        worker.init()
+
+        counter = worker.create_buffer(8)
+        with counter.host_view() as data:
+            struct.pack_into("<q", data, 0, 41)
+
+        def update(fail):
+            args = TaskArgs()
+            args.add_tensor(counter.tensor((1,), DataType.INT64), TensorArgType.INOUT)
+            args.add_scalar(fail)
+            return args
+
+        with pytest.raises(RuntimeError, match="injected error after private update"):
+            worker.run(lambda orch, _args, _cfg: orch.submit_sub(fast, update(1), worker=1))
+        with counter.host_view() as data:
+            assert struct.unpack_from("<q", data) == (41,)
+
+        shape = (N_ROWS, N_COLS)
+        count = N_ROWS * N_COLS
+        lhs, rhs, out = [worker.create_buffer(4 * count) for _ in range(3)]
+        for buffer, value in ((lhs, 2.0), (rhs, 3.0), (out, -1.0)):
+            with buffer.host_view() as data:
+                data[:] = struct.pack("f", value) * count
+        add = TaskArgs()
+        add.add_tensor(lhs.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+        add.add_tensor(rhs.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+        add.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+
+        def graph(orch, _args, config):
+            blocked, cpu_done, chip_done = TaskCompletion(), TaskCompletion(), TaskCompletion()
+            params = dict(result=str(tmp_path / "result"), value=3, entered=str(entered), gate=str(gate))
+            orch.submit_sub(slow, task_args(params), worker=0, completion=blocked)
+            try:
+                assert select.select([started], [], [], 5)[0] and started.read(1) == b"x"
+                orch.submit_sub(fast, update(0), worker=1, completion=cpu_done)
+                orch.submit_next_level(chip, add, config, worker=0, completion=chip_done)
+                assert cpu_done.wait(5)
+                assert chip_done.wait(10)
+                assert not blocked.done
+            finally:
+                release.write(b"x")
+            assert blocked.wait(5)
+
+        worker.run(graph)
+        assert (tmp_path / "result").read_text() == "3"
+        with counter.host_view() as data:
+            assert struct.unpack_from("<q", data) == (42,)
+        with out.host_view() as data:
+            assert data == struct.pack("f", 5.0) * count
+        for buffer in (counter, lhs, rhs, out):
+            worker.release_buffer(buffer)
+
+
 @scene_level(SceneTestLevel.NETWORK1)
-@pytest.mark.platforms(["a2a3"])
+@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
+@pytest.mark.direct_mpi
 def test_direct_mpi_remote_host_buffer_reuse(
-    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs, capsys
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    capsys,
+    require_mpi,
+    network1_mpi,
 ):
-    _require_direct_mpi()
-    controller_host = os.environ.get("NETWORK1_LOCAL_IP")
-    mpi_python = os.environ.get("NETWORK1_MPI_PYTHON")
-    if not controller_host or not mpi_python:
-        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required")
+    require_mpi(native=True, default_mpich=True)
+    controller_host, mpi_python = network1_mpi
     remote_host = st_network1_peer.endpoint.rsplit(":", 1)[0]
     _check_direct_mpi_host_buffers(
         st_platform,
@@ -190,8 +278,9 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
     payload = struct.Struct(f"{count}f")
     sentinel = payload.pack(*([-77.0] * count))
 
+    program = build_chip_callable(platform)
     with Worker(level=3, platform=platform, device_ids=list(device_ids), **placement) as worker:
-        chip = worker.register(build_chip_callable(platform))
+        chip = worker.register(program)
         worker.init()
         launch = worker._owned_mpi_launch
         assert launch is not None
@@ -263,25 +352,58 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
                 SharedMemory(name=name).close()
         print(f"Released and unlinked {len(buffers)} Host Buffers")
 
+    if len(device_ids) == 2:
+        _check_direct_mpi_group_after_restart(platform, device_ids, program, **placement)
+
     captured = capsys.readouterr()
     assert "Worker.release_buffer(identity=" not in captured.err, captured.err
     with capsys.disabled():
         print(captured.out, end="")
 
 
+def _check_direct_mpi_group_after_restart(platform, device_ids, program, **placement):
+    shape = (N_ROWS, N_COLS)
+    count = N_ROWS * N_COLS
+    payload = struct.Struct(f"{count}f")
+    with Worker(level=3, platform=platform, device_ids=list(device_ids), **placement) as worker:
+        chip = worker.register(program)
+        worker.init()
+        staging = worker.create_buffer(payload.size)
+        memories = [worker.device_memory(worker_id=i) for i in range(2)]
+        inputs = [memory.malloc(payload.size) for memory in memories]
+        outputs = [memory.malloc(payload.size) for memory in memories]
+        for target, buffer in enumerate(inputs):
+            ctypes.memmove(staging.base, payload.pack(*([2.0 + target] * count)), payload.size)
+            worker.copy_to(buffer, staging)
+
+        def submit_group(orch, _args, config):
+            tasks = []
+            for target in (1, 0):
+                task = TaskArgs()
+                task.add_tensor(inputs[target].tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                task.add_tensor(staging.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                task.add_tensor(outputs[target].tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+                tasks.append(task)
+            orch.submit_next_level_group(chip, tasks, config, workers=[1, 0])
+
+        for offset in (5.0, 9.0):
+            ctypes.memmove(staging.base, payload.pack(*([offset] * count)), payload.size)
+            worker.run(submit_group)
+            for target, buffer in enumerate(outputs):
+                worker.copy_from(staging, buffer)
+                assert ctypes.string_at(staging.base, payload.size) == payload.pack(*([offset + 2.0 + target] * count))
+        for memory, source, output in zip(memories, inputs, outputs):
+            memory.free(source)
+            memory.free(output)
+        worker.release_buffer(staging)
+
+
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
-def test_two_default_mpi_workers_run_independently(st_device_ids):
-    mpirun = shutil.which("mpirun")
-    if (
-        sys.platform != "linux"
-        or mpirun is None
-        or not hasattr(_task_interface, "_MpiDirectProgress")
-        or importlib.util.find_spec("mpi4py") is None
-        or _detect_launcher_family(mpirun) != "mpich"
-    ):
-        pytest.skip(_MPI_DISPATCH_SKIP)
+@pytest.mark.direct_mpi
+def test_two_default_mpi_workers_run_independently(st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
     script = (
         "import sys\n"
         "from examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch import _check_two_mpi_workers\n"
@@ -321,7 +443,7 @@ def _check_two_mpi_workers(first_id, second_id):
         handles = [worker.register(chip) for worker in workers]
         verify_handle = workers[1].register(verify_with_subworker)
         workers[0].init()
-        workers[1].init(prewarm_config=CallConfig())
+        workers[1].init(runtime_env=RuntimeEnv(ring_task_window=64))
         assert all(worker._mpi_direct_worker_ids == [0] and not worker._chip_pids for worker in workers)
         launch = workers[0]._owned_mpi_launch
         assert launch is not None and launch.topology.executors[0].collect_across_runs
@@ -348,11 +470,11 @@ def _check_two_mpi_workers(first_id, second_id):
 
 
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
-@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_MPI_DISPATCH_SKIP)
+@pytest.mark.direct_mpi
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
-def test_direct_mpi_chip_dispatch(st_platform, st_device_ids):
-    _require_direct_mpi()
+def test_direct_mpi_chip_dispatch(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
     script = (
         "import sys\n"
         "from examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch import _check_direct_mpi_chip_dispatch\n"
@@ -373,7 +495,8 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
     lhs = torch.full(shape, 2.0).share_memory_()
     rhs = torch.full(shape, 5.0).share_memory_()
     out = torch.full(shape, -77.0).share_memory_()
-    oversized = torch.empty(1024 * 1024 // lhs.element_size() + 1)
+    # The fixed-size kernel consumes the first tile of a staged input larger than 1 MiB.
+    large_lhs = torch.full((1024 * 1024 // (N_COLS * lhs.element_size()) + 1, N_COLS), 3.0)
     worker = Worker(
         level=3,
         platform=platform,
@@ -456,13 +579,7 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
 
         worker.run(read_private)
 
-        def reject(orch, _args, config):
-            task = TaskArgs()
-            task.add_tensor(make_tensor_arg(worker, oversized), TensorArgType.INPUT)
-            orch.submit_next_level(second, task, config, worker=0)
-
-        with pytest.raises(ValueError, match="exceeds the inline byte limit"):
-            worker.run(reject)
+        run(second, large_lhs, rhs, 8)
         run(second, lhs, rhs, 7)
         worker.unregister(second)
         run(worker.register(chip), lhs, rhs, 7)

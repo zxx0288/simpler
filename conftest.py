@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,7 +31,9 @@ import tempfile
 import time
 import typing
 from contextlib import ExitStack, contextmanager
+from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 
 # Make simpler's TIMING and NUL levels acceptable to pytest's `--log-level` validator.
 # pytest does `int(getattr(logging, level.upper(), level))`, so the value must
@@ -59,7 +62,7 @@ from simpler_setup import test_coverage as _test_coverage  # noqa: E402
 from simpler_setup import test_environments as _test_environments  # noqa: E402
 from simpler_setup.log_config import DEFAULT_LOG_LEVEL, configure_logging  # noqa: E402
 from simpler_setup.platform_info import ARCHS  # noqa: E402
-from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
+from simpler_setup.pto_isa import ensure_pto_isa_root, prepared_pto_isa_root  # noqa: E402
 from simpler_setup.scene_test import (  # noqa: E402
     SceneTestLevel,
     clear_compile_cache,
@@ -113,12 +116,8 @@ class DevicePool:
     def __init__(self, device_ids: list[int]):
         self._available = list(device_ids)
 
-    def allocate(self, n: int = 1) -> list[int]:
-        if n > len(self._available):
-            return []
-        allocated = self._available[:n]
-        self._available = self._available[n:]
-        return allocated
+    def allocate(self, n: int = 1, *, aligned: bool = False) -> list[int]:
+        return _ps.allocate_devices(self._available, n, aligned=aligned)
 
     def release(self, ids: list[int]) -> None:
         self._available.extend(ids)
@@ -262,6 +261,11 @@ def pytest_addoption(parser):
         default="all",
         help="Coverage partition selected by this invocation; CI passes it explicitly",
     )
+    parser.addoption(
+        "--require-direct-mpi",
+        action="store_true",
+        help="Fail a selected Direct MPI skip unless its platform and reason match a declared coverage exception",
+    )
     parser.addoption("--platform", action="store", default=None, help="Target platform (e.g., a2a3sim, a2a3)")
     parser.addoption("--device", action="store", default="0", help="Device ID or range (e.g., 0, 4-7)")
     parser.addoption(
@@ -342,14 +346,13 @@ def pytest_addoption(parser):
         "--core-swimlane-ring-size-mib",
         type=int,
         default=0,
-        help="A5 Core Swimlane ring payload in MiB per physical sub-core. "
-        "Zero inherits the worker size (initially 32).",
+        help="A5 Core Swimlane ring payload in MiB per physical sub-core. Zero inherits the worker size (initially 4).",
     )
     parser.addoption(
         "--enable-core-swimlane",
         action="store_true",
         default=False,
-        help="Capture Core Swimlane on A5 hardware (writes <output_prefix>/core_swimlane/raw/). "
+        help="Capture Core Swimlane on A5 hardware (writes <output_prefix>/recording_N/execution_M/core_swimlane/). "
         "Independent of --enable-chip-swimlane; not implied by any chip-swimlane level.",
     )
     parser.addoption(
@@ -386,8 +389,8 @@ def pytest_addoption(parser):
         "--enable-scope-stats",
         action="store_true",
         default=False,
-        help="Enable per-scope peak collection and emit <output_prefix>/scope_stats/scope_stats.jsonl "
-        "(per-scope ring-fill peaks).",
+        help="Write per-scope ring-fill peaks to "
+        "<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl.",
     )
     parser.addoption(
         "--enable-swimlane-overhead",
@@ -668,14 +671,34 @@ def _configure_ascend_logs(config) -> None:
     config.add_cleanup(patch.undo)
 
 
+def _prepare_session_pto_isa(config) -> None:
+    """A5 queue jobs consume the checkout prepared before device allocation."""
+    required = config.getoption("--require-pto-isa")
+    allocated = config.getoption("--platform") == "a5" and os.environ.get("TASK_DEVICE")
+    if allocated and not required:
+        return
+    try:
+        if allocated:
+            prepared_pto_isa_root()
+        else:
+            ensure_pto_isa_root(verbose=True)
+    except OSError as e:
+        if required:
+            pytest.exit(f"PTO-ISA required but unavailable: {e}", returncode=pytest.ExitCode.USAGE_ERROR)
+        print(f"[pytest] PTO-ISA pre-clone skipped: {e}", file=sys.stderr)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     """Register custom markers and apply global config."""
     config.addinivalue_line("markers", "platforms(list): supported execution platforms")
     config.addinivalue_line("markers", "ut_arches(*arches): architectures a Python unit test covers")
+    config.addinivalue_line("markers", "direct_mpi: test launches a real Direct MPI job")
     config.addinivalue_line("markers", "requires_hardware: test needs a real Ascend device")
     config.addinivalue_line("markers", "requires_toolkit: host unit test needs the Ascend SDK without a device")
-    config.addinivalue_line("markers", "device_count(n): number of NPU devices needed")
+    config.addinivalue_line(
+        "markers", "device_count(n, aligned=False): request n devices, optionally in one n-aligned contiguous block"
+    )
     config.addinivalue_line(
         "markers", "manual(platforms=None): test runs only when --manual is include or only on selected platforms"
     )
@@ -747,24 +770,7 @@ def pytest_configure(config):
     log_level = config.getoption("--log-level", default=None)
     configure_logging(log_level or DEFAULT_LOG_LEVEL)
 
-    # Pre-clone / refresh PTO-ISA up front so scene-test children inherit the
-    # pinned managed checkout resolved from pto_isa.pin.
-    # Pre-clone is an optimization, not a requirement: jobs that don't actually
-    # need PTO-ISA (e.g. pytest tests/ut on a runner without SSH keys) must not
-    # be aborted when the eager clone fails. If an actual scene test later needs
-    # PTO-ISA, scene_test.py's lazy path will re-raise the original error.
-    #
-    # --require-pto-isa flips that: callers that know PTO-ISA is mandatory
-    # (CI scene-test jobs) want the session to die here rather than fan out
-    # into device subprocesses that each re-attempt the clone.
-    try:
-        # Eager clone only — do not export PTO_ISA_ROOT into the ambient env
-        # (#1403). Downstream host builds receive the path via -DPTO_ISA_ROOT=.
-        ensure_pto_isa_root(verbose=True)
-    except OSError as e:
-        if config.getoption("--require-pto-isa"):
-            pytest.exit(f"PTO-ISA required but unavailable: {e}", returncode=pytest.ExitCode.USAGE_ERROR)
-        print(f"[pytest] PTO-ISA pre-clone skipped: {e}", file=sys.stderr)
+    _prepare_session_pto_isa(config)
 
     timeout = config.getoption("--pto-session-timeout")
     if timeout and timeout > 0:
@@ -777,12 +783,9 @@ def pytest_configure(config):
     # interactively with `kill -USR1 <pid>`.
     _install_child_faulthandler()
 
-    # xdist worker: bind this process to a single device id from the --device range.
-    # The dispatcher (or the user) supplies --device 0-7; xdist spawns N workers
-    # labelled gw0..gwN-1. We slice device_ids[worker_index] so each worker owns
-    # exactly one device. L2 Worker is session-scoped inside xdist children, so
-    # all tests on this worker share one ChipWorker init().
-    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
+    # Bind gwN to the Nth device only for this session's xdist workers.
+    # Independent pytest subprocesses inherit PYTEST_XDIST_WORKER, but not workerinput.
+    worker_id = getattr(config, "workerinput", {}).get("workerid")
     if worker_id and worker_id.startswith("gw"):
         try:
             idx = int(worker_id[2:])
@@ -989,6 +992,7 @@ class _ResourceJob(typing.NamedTuple):
     # ``--runtime``.
     runtime: str | None
     device_count: int
+    aligned_devices: bool = False
 
 
 def _collect_st_runtimes(items, level=None):
@@ -1010,7 +1014,7 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
 
     Two job kinds share one phase:
 
-      - ``l3``:         one per L3 ``SceneTestCase`` class.
+      - ``l3``:         one per L3 scene item, split by capacity.
         ``device_count`` is the max across the class's platform-matching
         cases selected by ``manual_mode``.
       - ``standalone``: one per non-class pytest function that declares its
@@ -1026,7 +1030,7 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
     """
     jobs: list[_ResourceJob] = []
 
-    # L3 SceneTestCase classes (one job per class, keyed on nodeid).
+    # Each parameterized L3 capacity group has its own nodeid.
     l3_by_nodeid: dict[str, _ResourceJob] = {}
     for item in items:
         if any(m.name == "skip" for m in item.iter_markers()):
@@ -1076,6 +1080,7 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
             label=item.name,
             runtime=runtime,
             device_count=dev_count,
+            aligned_devices=dev_marker.kwargs.get("aligned", False),
         )
     jobs.extend(standalone_by_nodeid.values())
 
@@ -1191,6 +1196,8 @@ def _resource_child_command(spec, device_ids, platform, manual_mode, cfg, *, sel
     if platform:
         command.extend(["--platform", platform])
     command.extend(["--manual", manual_mode])
+    if cfg.getoption("--require-direct-mpi", default=False):
+        command.append("--require-direct-mpi")
     command.extend(_test_environments.environment_argv(cfg))
     owns_receipt = selectors is None
     if selectors is None:
@@ -1467,6 +1474,7 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
                 _ps.Job(
                     label=label,
                     device_count=spec.device_count,
+                    aligned_devices=spec.aligned_devices,
                     build_cmd=_build,
                     cwd=str(cwd),
                     nodeid=spec.nodeid,
@@ -1526,8 +1534,8 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
     l2_failed = False
     # An active pytest-xdist plugin spreads L2 classes across devices. Each
     # worker slices --device 0-7 down to one id in pytest_configure (above),
-    # and the session-scoped st_worker fixture reuses one ChipWorker per
-    # (runtime, device).
+    # and the session pool reuses a ChipWorker while the runtime, device,
+    # SDMA setting and capacity match.
     xdist_active, xdist_options, xdist_workers = _l2_xdist_options(cfg, max_parallel)
     if max_parallel > 1 and not cfg.pluginmanager.hasplugin("xdist") and not cfg.pluginmanager.is_blocked("xdist"):
         print(
@@ -1817,9 +1825,8 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
 # ---------------------------------------------------------------------------
 # L2 worker-pool generation rotation and self-healing
 #
-# The L2 ``st_worker`` pool hands ONE ``ChipWorker`` to every SceneTestCase on
-# a (runtime, device) for the life of an xdist worker process. That amortizes
-# init cost, but it also means a single device-runtime error (an AICore
+# The L2 pool reuses a ChipWorker while the runtime, device, SDMA setting
+# and capacity match. A single device-runtime error (an AICore
 # op-timeout reaped by STARS, or a kernel-launch failure) poisons the shared
 # ACL/device context: every later test on that worker then fails at
 # ``halResMap`` (rc=62) / ``rtMalloc`` (507899) — one failure cascades into the
@@ -1851,14 +1858,29 @@ _ST_CALL_EXCINFO = "_st_call_excinfo"
 
 # hookwrapper (not the 8.0+ `wrapper=True`) so this works across the whole
 # declared pytest range (test extra pins only `pytest>=6.0`). We stash
-# call.excinfo for the side effect and don't touch the result.
-@pytest.hookimpl(hookwrapper=True)
+# call.excinfo before the L2 fixture finalizes.
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_makereport(item, call):
     if call.when == "call":
         for index, (key, _) in enumerate(item.user_properties):
             if key == "simpler_executed":
                 item.user_properties[index] = (key, "true")
-    yield
+    outcome = yield
+    report = outcome.get_result()
+    if item.config.getoption("--require-direct-mpi") and item.get_closest_marker("direct_mpi"):
+        expected_failure = hasattr(report, "wasxfail")
+        allowed_skip = False
+        if report.skipped and not expected_failure and call.excinfo is not None:
+            reason = _test_coverage.declared_skip_reason(
+                item, item.config.getoption("--platform"), item.config.getoption("--test-environment")
+            )
+            allowed_skip = isinstance(call.excinfo.value, pytest.skip.Exception) and str(call.excinfo.value) == reason
+        if (report.skipped or expected_failure) and not allowed_skip:
+            reason = report.wasxfail if expected_failure else report.longrepr
+            if expected_failure:
+                del report.wasxfail
+            report.outcome = "failed"
+            report.longrepr = f"Required Direct MPI test did not run successfully: {report.nodeid}: {reason}"
     # A fixture that depends on st_worker may dispatch during setup. Preserve
     # that error before st_worker's teardown finalizer decides whether its
     # Worker can return to the session pool; its retirement decision consumes
@@ -1949,7 +1971,7 @@ class _L2WorkerPool(dict):
                 raise
 
     @contextmanager
-    def isolated(self, platform, runtime, device_pool, poisoned_runtimes):
+    def isolated(self, platform, runtime, device_pool, poisoned_runtimes, *, capacity=()):
         """Fresh private tables with a device lifetime that cannot overlap the pool."""
         ids = device_pool.allocate(1)
         if not ids:
@@ -1958,10 +1980,12 @@ class _L2WorkerPool(dict):
             self.retire_device(ids[0], poisoned_runtimes)
             from simpler.worker import Worker  # noqa: PLC0415
 
+            from simpler_setup.scene_test import _worker_init_options  # noqa: PLC0415
+
             worker = Worker(level=2, device_id=ids[0], platform=platform, runtime=runtime)
             worker._st_device_id = ids[0]
             try:
-                worker.init()
+                worker.init(**_worker_init_options(capacity))
                 yield worker
             except BaseException as original_error:
                 try:
@@ -2054,6 +2078,44 @@ def st_platform(request):
 
 
 @pytest.fixture(scope="session")
+def require_mpi():
+    """Return a matching launcher, with optional native and Worker.init requirements."""
+
+    @cache
+    def require(*, native: bool = False, default_mpich: bool = False) -> str:
+        from simpler.mpi_direct_runtime import _import_mpi, _native_progress_type  # noqa: PLC0415
+        from simpler.mpi_direct_supervisor import _detect_launcher_family, _mpi_vendor_family  # noqa: PLC0415
+
+        launcher = shutil.which("mpirun")
+        if launcher is None:
+            pytest.skip("Direct MPI requires mpirun on PATH")
+        assert launcher is not None
+        try:
+            mpi = _import_mpi()
+            vendor = mpi.get_vendor()[0]
+            if _detect_launcher_family(launcher) != _mpi_vendor_family(vendor):
+                raise RuntimeError(f"MPI launcher does not match mpi4py vendor {vendor}")
+            if default_mpich and (sys.platform != "linux" or vendor != "MPICH"):
+                raise RuntimeError("The default Direct MPI launch path requires Linux with MPICH")
+            if native and _native_progress_type().library_version().strip() != mpi.Get_library_version().strip():
+                raise RuntimeError("Simpler and mpi4py must use the same MPI library")
+        except (OSError, RuntimeError) as exc:
+            pytest.skip(f"Direct MPI prerequisites unavailable: {exc}")
+        return launcher
+
+    return require
+
+
+@pytest.fixture
+def network1_mpi():
+    local_ip = os.environ.get("NETWORK1_LOCAL_IP")
+    rank_python = os.environ.get("NETWORK1_MPI_PYTHON")
+    if not local_ip or not rank_python:
+        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required for Direct MPI Network1 tests")
+    return local_ip, rank_python
+
+
+@pytest.fixture(scope="session")
 def st_network1_peer():
     """Network1 endpoint and remote device pool from the network1 runner environment."""
     endpoint = os.environ.get("NETWORK1_REMOTE_ENDPOINT", "")
@@ -2142,8 +2204,8 @@ def _register_l2_poison_skip(node):
     Called from the *two* ``st_worker`` poison guards only — legitimate skips
     (``@pytest.mark.skip``, platform-required, ``requires SceneTestCase``,
     ``No cases matched``) never reach this sink and so are never retried. The
-    record is a class selector (``ClassName::``) because one ``test_run`` node
-    runs every case of its class; ``--case ClassName::`` reselects them all.
+    record is a class selector (``ClassName::``) so the dispatcher reselects
+    every capacity group for that class.
 
     The sink is a per-runtime JSONL file shared across the xdist-worker → L2
     subprocess → dispatcher process boundaries; ``O_APPEND`` makes concurrent
@@ -2231,13 +2293,44 @@ def _l2_poisoned():
     return set()
 
 
+def pytest_generate_tests(metafunc):
+    """Use one invocation per selected capacity when a scene mixes Worker sizes."""
+    cls = metafunc.cls
+    fixture = next((name for name in ("_isolated_l2_worker", "st_worker") if name in metafunc.fixturenames), None)
+    if fixture is None or cls is None or not hasattr(cls, "_st_runtime"):
+        return
+    platform = metafunc.config.getoption("--platform")
+    if not platform:
+        return
+    from simpler_setup.scene_test import _case_runtime_capacity  # noqa: PLC0415
+
+    if len({_case_runtime_capacity(cls, case, platform) for case in getattr(cls, "CASES", ())}) <= 1:
+        return
+    request = SimpleNamespace(node=metafunc.definition, config=metafunc.config)
+    selected = cls()._matching_cases(platform, request)
+    capacities = list(dict.fromkeys(_case_runtime_capacity(cls, case, platform) for case in selected))
+    if capacities:
+        metafunc.parametrize(fixture, capacities, indirect=True)
+
+
+def _scene_capacity(request, cls, platform):
+    from simpler_setup.scene_test import _case_runtime_capacity  # noqa: PLC0415
+
+    if hasattr(request, "param"):
+        return request.param
+    cases = getattr(cls, "CASES", ())
+    return _case_runtime_capacity(cls, cases[0], platform) if cases else ()
+
+
 @pytest.fixture(scope="class")
 def _isolated_l2_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
     """Class-owned L2 Worker with empty tables, disjoint from pooled lifetimes."""
     cls = request.node.cls
     if cls is None or not hasattr(cls, "_st_runtime"):
         pytest.skip("isolated st_worker requires a SceneTestCase subclass")
-    with _l2_worker_pool.isolated(st_platform, cls._st_runtime, device_pool, _l2_poisoned) as worker:
+    with _l2_worker_pool.isolated(
+        st_platform, cls._st_runtime, device_pool, _l2_poisoned, capacity=_scene_capacity(request, cls, st_platform)
+    ) as worker:
         yield worker
 
 
@@ -2245,7 +2338,7 @@ def _isolated_l2_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_
 def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):  # noqa: PLR0912
     """Per-test Worker.
 
-    L2: session-scoped, reused across classes with the same (runtime, device).
+    L2: session-scoped, reused for matching runtime, device, SDMA and capacity.
     L3: per-test (registers sub-callables at init, can't be reused).
     """
     cls = request.node.cls
@@ -2254,9 +2347,10 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 
     level = cls._st_level
     runtime = cls._st_runtime
-    from simpler_setup.scene_test import _class_wants_sdma  # noqa: PLC0415
+    from simpler_setup.scene_test import _class_wants_sdma, _worker_init_options  # noqa: PLC0415
 
     wants_sdma = _class_wants_sdma(cls)
+    capacity = _scene_capacity(request, cls, st_platform)
 
     if level == 2:
         # A prior test on this runtime poisoned the device and the rebuild below
@@ -2272,7 +2366,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
                 f"507899 cascade (a fresh worker process recovers)."
             )
 
-        # L2 share: reuse any Worker already created for this runtime in the
+        # L2 share: reuse a Worker with matching runtime and capacity in the
         # current process. Under xdist, each worker process is sliced to a
         # single device so there's at most one matching entry. On first call
         # we allocate a device from the pool and immediately release it back —
@@ -2287,7 +2381,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         # pool key and gates reuse. Ordering puts every sdma test after the
         # rest, so the swap happens once, at the end.
         for (rt, dev_id, pooled_sdma), existing in _l2_worker_pool.items():
-            if rt == runtime and pooled_sdma == wants_sdma:
+            if rt == runtime and pooled_sdma == wants_sdma and existing._st_runtime_capacity == capacity:
                 _register_l2_pool_recycle(request, _l2_worker_pool, (rt, dev_id, pooled_sdma), _l2_poisoned)
                 yield existing
                 return
@@ -2307,13 +2401,14 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 
         w = Worker(level=2, device_id=dev_id, platform=st_platform, runtime=runtime, enable_sdma=wants_sdma)
         w._st_device_id = dev_id
+        w._st_runtime_capacity = capacity
         # First rebuild after a poison-and-heal lands here. On arches where the
         # device re-inits cleanly this just works; on a5 the op-timeout poison
         # survives close()+reset, so Worker.init raises a device-runtime error —
         # mark the runtime poisoned and skip (this test and every later one for
         # the runtime) instead of surfacing a raw 507899 setup ERROR.
         try:
-            w.init()
+            w.init(**_worker_init_options(capacity))
         except RuntimeError as e:
             if _requires_l2_worker_retirement_msg(str(e)):
                 _l2_poisoned.add(runtime)
@@ -2338,12 +2433,6 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
     elif level == 3:
         max_devices = max((c.get("config", {}).get("device_count", 1) for c in cls.CASES), default=1)
         max_subs = max((c.get("config", {}).get("num_sub_workers", 0) for c in cls.CASES), default=0)
-        from simpler_setup.scene_test import _scene_admission_kwargs  # noqa: PLC0415
-
-        try:
-            admission_kwargs = _scene_admission_kwargs(cls, cls.CASES)
-        except SystemExit as error:
-            pytest.fail(str(error))
         ids = device_pool.allocate(max_devices)
         if not ids:
             pytest.fail(
@@ -2366,7 +2455,6 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
                 runtime=runtime,
                 enable_sdma=wants_sdma,
                 collect_across_runs=getattr(cls, "_st_collect_across_runs", False),
-                **admission_kwargs,
             )
             cleanup.callback(w.close)
             w._st_device_id = ids[0]  # expose primary device to test_run for profiling snapshots
@@ -2387,7 +2475,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
             cls._st_sub_handles = sub_handles
             cls._st_chip_handles = chip_handles
 
-            w.init()
+            w.init(**_worker_init_options(capacity))
             yield w
 
 
@@ -2395,10 +2483,11 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 def st_device_ids(request, device_pool, _l2_worker_pool):
     """Allocate device IDs. Use @pytest.mark.device_count(n) to request multiple."""
     marker = request.node.get_closest_marker("device_count")
-    n = marker.args[0] if marker else 1
-    ids = device_pool.allocate(n)
+    n = int(marker.args[0]) if marker and marker.args else 1
+    aligned = marker.kwargs.get("aligned", False) if marker else False
+    ids = device_pool.allocate(n, aligned=aligned)
     if not ids:
-        pytest.fail(f"need {n} devices")
+        pytest.fail(f"need {n} aligned devices" if aligned else f"need {n} devices")
     # Standalone/manual Worker tests can be selected into the same direct
     # pytest process as SceneTestCase classes. A pooled ChipWorker owns the
     # physical device, so retire it before handing that id to an independent

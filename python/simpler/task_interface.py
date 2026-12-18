@@ -90,6 +90,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     RunPreparationRefused,
     RuntimeEnv,
     TaskArgs,
+    TaskCompletion,
     TaskHandle,
     TaskState,
     TensorArgType,
@@ -179,10 +180,7 @@ def _assert_bindings_match_source_tree() -> None:
     (``editable.rebuild = false``) while this file is read live, so switching
     branches or rebasing moves the Python source out from under a fixed binary.
     Nothing then rebuilds, and a changed struct layout — `CallConfig` losing a
-    field, say — makes attributes read as 0 with no error at all. That surfaces
-    much later as a plausible-looking runtime rejection
-    (``launch_aicpu_num (1) must be 0 (auto) or in range [2, 4]``) and reads as a product
-    bug, so it is worth one git call at import to stop.
+    field, say — makes attributes read as 0 with no error at all.
 
     Only source-tree installs are checked: a wheel has no ``.git`` to compare
     against, and a build with no git available carries an empty stamp.
@@ -255,6 +253,7 @@ __all__ = [
     "TensorArgType",
     "TensorTransfer",
     "TaskArgs",
+    "TaskCompletion",
     "TaskHandle",
     "RemoteAddressSpace",
     "RemoteBufferHandle",
@@ -810,6 +809,8 @@ class _RemoteTaskArgsSidecar:
     inline_payload: bytes = b""
     domain_contexts: tuple[_DomainContextBinding, ...] = ()
     host_directions: tuple[ArgDirection, ...] = ()
+    host_socket: int = -1
+    host_fds: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -884,6 +885,7 @@ class _RemoteTaskArgsStorage:
 
 _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
 _TASK_ARGS_CLEAR = TaskArgs.clear
+_TASK_ARGS_SNAPSHOT_FOR_REPLAY = TaskArgs.snapshot_for_replay
 _REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = weakref.WeakKeyDictionary()
 _REMOTE_TASK_ARGS_STORAGE_LOCK = threading.Lock()
 
@@ -974,6 +976,19 @@ def _task_args_clear(self: TaskArgs) -> None:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
 
 
+def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
+    """Copy local argument descriptors or return None for unsupported bindings.
+
+    Keep buffers and resources named by scalars alive until the last replay
+    completes. A snapshot does not retain them. Never reuse orch.alloc() or
+    worker.alloc_shared_tensor() intermediates across runs, even with FORK_SHM.
+    """
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        if self in _REMOTE_TASK_ARGS_STORAGE:
+            return None
+        return _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
+
+
 def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank: int) -> None:
     """Append a domain context scalar, resolved on the target chip at submission."""
     if not isinstance(domain, CommDomainHandle):
@@ -993,6 +1008,7 @@ def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank
 TaskArgs.add_domain_context = _task_args_add_domain_context
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
+TaskArgs.snapshot_for_replay = _task_args_snapshot_for_replay
 
 
 def _remote_tensor_nbytes(shape: tuple[int, ...], dtype: DataType) -> int:
@@ -1166,8 +1182,8 @@ class ChipDomainContext:
     device_ctx: int
     local_window_base: int
     actual_window_size: int
-    # Each named window slice as a device ``VMM_WINDOW`` Buffer owned by this chip. Name a task
-    # arg with ``buffers[name].tensor(shapes, dtype)`` and dispatch it only to this chip (``domain_rank``).
+    # Named slices for this chip only. The controller sees a Host mapping, a mailbox
+    # VMM_WINDOW descriptor or an MPI REMOTE_SIDECAR reference to a chip-owned window.
     buffers: dict[str, Buffer]
 
 
@@ -1251,6 +1267,8 @@ class CommDomainHandle:
         "requested_window_size",
         "memory_source",
         "_host_mappings",
+        "_backend_release",
+        "_fabric_windows",
         "_ccu_register_fn",
         "_ccu_registrations",
         "_ccu_registration_lock",
@@ -1288,6 +1306,8 @@ class CommDomainHandle:
         self.name = name
         self.memory_source = memory_source
         self._host_mappings = []
+        self._backend_release = None
+        self._fabric_windows: tuple[tuple[bytes, int, int], ...] = ()
         self._ccu_register_fn = None
         self._ccu_registrations = {}
         self._ccu_registration_lock = threading.RLock()
@@ -1769,21 +1789,26 @@ def _resolve_collect_across_runs(collect_across_runs: bool | None, dfx_session: 
     return bool(dfx_session)
 
 
+# One 64 KiB mailbox table holds the run identities and in-flight handoffs.
+# The device allocates storage on demand as these identities are leased.
+_AUTOMATIC_IDENTITY_DIRECTORY_SETS = (64 * 1024) // MAILBOX_RUN_ENTRY_STRIDE - MAILBOX_REQUEST_FRAMES
+
+
 def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and environment options initialize one native owner
     impl: _ChipWorker,
     device_id: int,
     bins: RuntimeBinaries,
     *,
     log_level: int | None = None,
-    prewarm_config: CallConfig | None = None,
+    runtime_env: RuntimeEnv | None = None,
     enable_sdma: bool = False,
     collect_across_runs: bool = False,
     workspace_budget_bytes: int = 0,
     manage_workspace: bool = False,
-    requested_pipeline_depth: int = 0,
+    automatic_admission: bool = False,
     borrowed_context_generation: int | None = None,
     disable_pgo: bool = False,
-) -> None:
+) -> bool:
     """Bind one native chip runtime from binary paths and initialize its host logger.
 
     The caller owns lifecycle admission, callable slots and cleanup after failure.
@@ -1792,13 +1817,16 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     dispatcher_path = getattr(bins, "dispatcher_path", None)
     sim_context_path = getattr(bins, "sim_context_path", None)
     sdma_warmup_path = getattr(bins, "sdma_warmup_path", None)
-    init_options = {}
+    init_options: dict[str, Any] = {}
     if disable_pgo:
         init_options["disable_pgo"] = True
     if borrowed_context_generation is not None:
         init_options["borrowed_context_generation"] = borrowed_context_generation
         # Borrowed bootstrap takes no Program-owned SDMA warmup ELF.
         sdma_warmup_path = None
+    required_a5_calendar_host_contract = getattr(bins, "a5_calendar_host_contract_version", None)
+    if required_a5_calendar_host_contract is not None:
+        init_options["required_a5_calendar_host_contract"] = int(required_a5_calendar_host_contract)
     # C++ retains libcpu_sim_context.so in the sim process registry. Sim has
     # no dispatcher; onboard bootstrap consumes its actual binary path.
     impl.init(
@@ -1807,16 +1835,19 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
         str(bins.aicore_path),
         "" if dispatcher_path is None else str(dispatcher_path),
         int(device_id),
-        prewarm_config,
+        runtime_env,
         bool(enable_sdma),
         "" if sim_context_path is None else str(sim_context_path),
         "" if sdma_warmup_path is None else str(sdma_warmup_path),
         bool(collect_across_runs),
         int(workspace_budget_bytes),
         bool(manage_workspace),
-        int(requested_pipeline_depth),
+        _AUTOMATIC_IDENTITY_DIRECTORY_SETS if automatic_admission else 0,
         **init_options,
     )
+    # The runtime installs its workspace owner during init. Only endpoints
+    # that can measure their resources publish updates to the orchestrator.
+    return automatic_admission and bool(impl.automatic_admission)
 
 
 class ChipWorker:
@@ -1859,13 +1890,12 @@ class ChipWorker:
         # must not depend on.
         bins: Any,
         log_level: int | None = None,
-        prewarm_config: CallConfig | None = None,
+        runtime_env: RuntimeEnv | None = None,
         enable_sdma: bool = False,
         collect_across_runs: bool | None = None,
         dfx_session: bool | None = None,
         workspace_budget_bytes: int = 0,
         manage_workspace: bool = False,
-        requested_pipeline_depth: int = 0,
         *,
         disable_pgo: bool = False,
     ):
@@ -1885,7 +1915,8 @@ class ChipWorker:
             device_id: NPU device ID to attach the calling thread to.
             bins: A `simpler_setup.runtime_builder.RuntimeBinaries` (or any
                 object exposing host_path / aicpu_path / aicore_path /
-                sim_context_path / dispatcher_path / sdma_warmup_path).
+                sim_context_path / dispatcher_path / sdma_warmup_path, plus
+                optional ``a5_calendar_host_contract_version``).
                 ``dispatcher_path`` is required for onboard platforms and
                 ignored on sim (set to None). ``sdma_warmup_path`` is optional
                 everywhere: without it the first TPREFETCH_ASYNC pays the cold
@@ -1893,6 +1924,8 @@ class ChipWorker:
             log_level: Threshold (10=DEBUG, 20=INFO, 25=TIMING, 30=WARN,
                 40=ERROR, 60=NUL). Defaults to a snapshot of the simpler
                 logger via `_log.get_current_config()`.
+            runtime_env: Runtime capacities copied at initialization. The worker
+                provisions storage as needed within the declared capacities.
             workspace_budget_bytes: Finite byte budget for this context's
                 workspace regions — the per-slot retained temporary buffer and
                 the three pooled arena regions. 0 (the default) enforces no
@@ -1912,16 +1945,6 @@ class ChipWorker:
                 instead of discarded. Kept so existing callers keep working. A
                 simulated backend manages no device workspace and is
                 unchanged.
-            requested_pipeline_depth: How many native run-resource sets this
-                context may hold at once, or 0 for the standing default of
-                two — which is what every runtime granted before this
-                argument existed, so a caller who asks for nothing keeps that
-                capacity and that footprint however high the runtime's
-                published maximum goes. The granted count is the smaller of
-                what is asked and the runtime's supported maximum, and it is
-                latched here — before any per-slot storage is built or
-                prewarmed — because nothing can resize those pools
-                afterwards. `pipeline_depth` reports what was granted.
             collect_across_runs: Let a run's records outlive its own boundary,
                 so the sealing and the file write happen while the next run
                 executes instead of at the boundary. Off when neither this nor
@@ -1958,16 +1981,14 @@ class ChipWorker:
                 be published for a run that never launched or that later failed
                 on the device.
 
-                With args dump enabled this also moves that run's argument
-                *content*: its payload file and its manifest are finished in
-                the background, so the payload file may still be growing when a
-                reader opens it, and the manifest is what publication produces.
-                Each run owns an exclusive `args.e<epoch>.bin`, the manifest
-                names it through the `bin_file` field readers already use, and
-                nothing is deleted — a reused output prefix accumulates files. A
-                run that dies without an observed device fence is **not**
-                recovered on this path, which the default path does do; see
-                docs/dfx/args-dump.md.
+                Device collectors share `recording_N/execution_M/` under the
+                output prefix. Args Dump finishes writing the payload in the
+                background before publishing `args_dump/args_dump.json`.
+                Read the published manifest's `bin_file` field to locate the
+                optional `args.bin` in the same directory.
+                Reusing a prefix preserves earlier executions. A run that dies
+                without an observed device fence cannot be recovered on this
+                path. See docs/dfx/args-dump.md for the default path.
             dfx_session: The name this option shipped under, accepted as an
                 alias. Giving both spellings different values is an error.
             disable_pgo: Defaults to False. Set True to bypass online Calendar
@@ -1982,6 +2003,10 @@ class ChipWorker:
         """
         if not isinstance(disable_pgo, bool):
             raise TypeError("disable_pgo must be a bool")
+        if runtime_env is not None:
+            snapshot = RuntimeEnv(runtime_env)
+            snapshot.validate()
+            runtime_env = snapshot
         with self._lifecycle_lock:
             if self._init_in_progress:
                 raise RuntimeError("ChipWorker.init() is already in progress")
@@ -1996,12 +2021,12 @@ class ChipWorker:
                 device_id,
                 bins,
                 log_level=log_level,
-                prewarm_config=prewarm_config,
+                runtime_env=runtime_env,
                 enable_sdma=enable_sdma,
                 collect_across_runs=_resolve_collect_across_runs(collect_across_runs, dfx_session),
                 workspace_budget_bytes=workspace_budget_bytes,
                 manage_workspace=manage_workspace,
-                requested_pipeline_depth=requested_pipeline_depth,
+                automatic_admission=getattr(bins, "dispatcher_path", None) is not None,
                 disable_pgo=disable_pgo,
             )
             for slot_id, callable_obj in list(self._callable_registry.items()):
@@ -2175,8 +2200,8 @@ class ChipWorker:
                 their live source registration. ChipStorageTaskArgs is accepted
                 for compatibility with callers supplying resolved addresses.
             config: Optional CallConfig. If None, a default is created.
-            **kwargs: Overrides applied to config (e.g.
-                ``aicpu_thread_num=2``). A run always takes the whole device;
+            **kwargs: Overrides applied to config, such as ``output_prefix``.
+                A run always takes the whole device;
                 orchestration reads the resulting width back through
                 ``rt_available_cluster_count()``.
 
@@ -2213,7 +2238,7 @@ class ChipWorker:
                     expected = 1
                     shapes, strides = tensor.shapes, tensor.strides
                     for dim in range(len(shapes) - 1, -1, -1):
-                        if strides[dim] != expected:
+                        if shapes[dim] != 1 and strides[dim] != expected:
                             raise ValueError(f"ChipWorker.run: argument {i} requires contiguous H2D storage")
                         expected *= shapes[dim]
                 registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
@@ -2282,9 +2307,9 @@ class ChipWorker:
     def _prepare_native_run_with_pipeline_lease(self, callable_id, args, slot_id, generation, config=None, **kwargs):
         """Prepare one native run without crossing its device launch fence.
 
-        The lease generation is validated during admission. The returned
-        token's unique prepare epoch is authoritative for subsequent
-        launch/poll/wait/finalize calls on this ChipWorker.
+        Admission validates the lease generation. Pass the returned handle
+        to launch, poll, wait and finalize on this ChipWorker. Its read-only
+        identity remains available for diagnostics after finalization.
         Keep every tensor backing buffer referenced by ``args`` alive until
         finalize returns.
         """
@@ -2375,55 +2400,9 @@ class ChipWorker:
         return self._impl.unobserved_completed_run_high_water
 
     @property
-    def pipeline_depth(self):
-        return self._impl.pipeline_depth
-
-    @property
-    def launch_depth(self):
-        """How many runs this worker may have launched at once, after its request was resolved."""
-        return self._impl.launch_depth
-
-    def enable_automatic_admission(self) -> bool:
-        """Let this worker's device context size its own run concurrency.
-
-        Asked once, after init, by a caller that specified no depth and no byte budget. Returns
-        False when the loaded module or the context cannot — a simulated backend, a borrowed
-        context, or a module without the entry — and the worker then admits exactly what it was
-        granted, as it did before.
-        """
-        return bool(self._impl._enable_automatic_admission())  # noqa: SLF001 -- no public equivalent
-
-    @property
     def automatic_admission(self) -> bool:
         """Whether this worker's context sizes its own run concurrency."""
         return bool(self._impl.automatic_admission)
-
-    @property
-    def admissible_run_resource_sets(self) -> int:
-        """Run-resource sets this context reports it can hold right now.
-
-        A count of identities, never a byte figure: it is one until a run has completed its
-        resource commit, grows with what this context has proved it can hold, and falls when those
-        resources are reclaimed or become unprovable. The granted count on a context that does not
-        size itself.
-        """
-        return int(self._impl.admissible_run_resource_sets)
-
-    def configure_launch_depth(self, depth):
-        """Ask, before init, for a launch depth.
-
-        Depth 1 is the serial path: nothing is ordered behind anything, and no run constructs the
-        boundary that would let it be.
-
-        Rejected rather than coerced: ``int(1.9)`` is 1 and ``int(True)`` is 1, so coercion would
-        silently pick a device-work capacity the caller did not ask for. ``bool`` is an ``int``
-        subclass, hence the exact type test.
-        """
-        if type(depth) is not int:
-            raise TypeError(f"launch_depth must be an int, got {type(depth).__name__}")
-        if depth < 1:
-            raise ValueError(f"launch_depth must be >= 1, got {depth}")
-        self._impl.configure_launch_depth(depth)
 
     @property
     def supports_joined_native_launch(self):
@@ -2438,14 +2417,13 @@ class ChipWorker:
         """
         self._impl.set_exported_device_regions_live(bool(live))
 
-    @property
-    def runtime_slot_count(self):
-        return self._impl.runtime_slot_count
+    def runtime_buffer_addr(self, run):
+        """Return this native run's host storage address, or zero when unavailable.
 
-    @property
-    def runtime_buffer_addrs(self):
-        """Address of each opaque host native-run storage buffer, in slot order."""
-        return list(self._impl.runtime_buffer_addrs)
+        The diagnostic snapshot does not retain the storage. Keep the run
+        alive and exclude finalization while using the address.
+        """
+        return int(self._impl.runtime_buffer_addr(run))
 
     def arena_bank_gm_heap_base(self, bank_id):
         """Committed GM heap base of one arena bank, or 0 when uncommitted."""
@@ -2460,9 +2438,9 @@ class ChipWorker:
         """Whether this runtime exposes platform-owned device address windows."""
         return self._impl.has_fixed_memory_windows
 
-    def get_fixed_memory_window(self, core_id: int) -> tuple[int, int]:
+    def get_fixed_memory_window(self, core_id: int, device_id: int = -1) -> tuple[int, int]:
         """Return (device address, size in bytes) for local SRAM or global memory (-1)."""
-        return self._impl.get_fixed_memory_window(core_id)
+        return self._impl.get_fixed_memory_window(core_id, device_id)
 
     def malloc(self, size):
         """Allocate memory. Returns a pointer (uint64)."""

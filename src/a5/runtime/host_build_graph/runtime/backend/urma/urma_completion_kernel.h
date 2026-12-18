@@ -34,12 +34,62 @@ struct PercounterUrmaTokenCheck {
     }
 };
 
+// One AIV owns the validated group until the kernel returns. WriterRuntime bounds
+// the registered prefix and closes the reservation before reporting a post error.
+struct UrmaPutWriter {
+    using Reservation = comm::async::CompletionReservation;
+    AsyncCtx &ctx;
+    __gm__ pto2::resident::AsyncGroupData *group;
+    uint32_t first_row;
+    uint32_t row_count;
+
+    __aicore__ int32_t error_code() const { return group->error_code; }
+    __aicore__ void fail(int32_t code) {
+        if (group->error_code == SIMPLER_ERROR_NONE) group->error_code = code;
+    }
+    __aicore__ void publish() {}
+
+    __aicore__ bool check_completion_capacity(uint64_t required) {
+        const uint32_t count = group->count;
+        if (count <= group->capacity) {
+            if (group->reservation_limit != 0) return false;
+            if (required <= group->capacity - count) return true;
+        }
+        fail(SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+        return false;
+    }
+
+    __aicore__ bool reserve(uint32_t upper_bound, Reservation &out) {
+        const auto r = pto2::resident::detail::reserve_open_conditions(ctx.resident, group, upper_bound);
+        out.opaque0 = r.serial;
+        out.valid = r.serial != 0;
+        out.capacity = r.capacity;
+        return r.serial != 0;
+    }
+
+    __aicore__ bool commit(Reservation &, const CompletionToken &token) {
+        const uint32_t row = static_cast<uint32_t>(token.addr >> 32);
+        if (row - first_row >= row_count) {
+            fail(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+            return false;
+        }
+        pto2::resident::detail::append_reserved_condition(ctx.resident, group, token);
+        return true;
+    }
+
+    __aicore__ bool finish(Reservation &out, uint32_t) {
+        out.valid = false;
+        pto2::resident::detail::close_reservation(group);
+        return true;
+    }
+};
+
 class PercounterRequestAdapter {
 public:
     explicit __aicore__ PercounterRequestAdapter(AsyncCtx &ctx) :
         ctx_(ctx) {}
 
-    template <typename Dst, typename Src>
+    template <typename PutOps = NativePutOps, typename Dst, typename Src>
     inline __aicore__ bool submit(
         UrmaRequestDescriptor<Dst, Src> desc, pto::comm::AsyncSession *bound, const __gm__ CommWorkspace *workspace
     ) {
@@ -47,11 +97,18 @@ public:
         if (desc.domain && workspace && (desc.domain->addr != workspace->addr || desc.domain->size != workspace->size))
             return invalid();
         if (!select_domain(desc.workspace, desc.remote_rank, workspace ? workspace : desc.domain)) return false;
-        HbgCompletionWriter<AsyncCtx, PercounterUrmaTokenCheck> writer{ctx_, PercounterUrmaTokenCheck{domain_}};
+        if (!bound && desc.op == UrmaOp::TPUT) {
+            UrmaPutWriter writer{ctx_, group_, desc.remote_rank * domain_->rows_per_peer, domain_->rows_per_peer};
+            if (workspace) desc.domain = workspace;
+            comm::async::urma::WriterRuntime<UrmaPutWriter> runtime{writer, UINT32_MAX};
+            const bool submitted = submit_chunked_urma_request<PutOps>(runtime, desc);
+            return !comm::async::urma::finish_submit(writer, runtime, submitted).failed();
+        }
         auto request = desc.op == UrmaOp::TPUT ?
                            comm::async::urma::tput(desc.dst, desc.src, desc.workspace, desc.remote_rank) :
                            comm::async::urma::tget(desc.dst, desc.src, desc.workspace, desc.remote_rank);
         request.domain = workspace ? workspace : desc.domain;
+        HbgCompletionWriter<AsyncCtx, PercounterUrmaTokenCheck> writer{ctx_, PercounterUrmaTokenCheck{domain_}};
         const auto result =
             bound ? comm::async::submit_request(writer, request, *bound) : comm::async::submit_request(writer, request);
         return !result.failed();
@@ -72,6 +129,17 @@ public:
         return !comm::async::submit_request(writer, request, bound ? *bound : session).failed();
     }
 
+    inline __aicore__ bool wait(const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event) {
+        if (!bind_domain(session.contextGm, nullptr)) return false;
+        // Empty native events have no peer encoded in their handle.
+        if (event.handle && !valid_peer(static_cast<uint32_t>(event.handle >> pto::comm::urma::kUrmaHandleRankShift)))
+            return invalid();
+        const uint64_t sender = session.qpIdxBase / domain_->jetties_per_core;
+        return wait_native_rows(session, event, [&](const CompletionToken &token) __aicore__ {
+            return percounter::poll_urma(token, *domain_, sender + 1);
+        });
+    }
+
 private:
     inline __aicore__ bool invalid() {
         pto2::detail::defer_error(ctx_, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -79,8 +147,19 @@ private:
     }
 
     inline __aicore__ bool select_domain(__gm__ uint8_t *workspace, uint32_t peer, const __gm__ CommWorkspace *desc) {
+        if (!bind_domain(workspace, desc)) return false;
+        if (!valid_peer(peer)) return invalid();
+        return true;
+    }
+
+    inline __aicore__ bool valid_peer(uint32_t peer) const {
+        return peer < domain_->rank_count && peer != domain_->local_rank;
+    }
+
+    inline __aicore__ bool bind_domain(__gm__ uint8_t *workspace, const __gm__ CommWorkspace *desc) {
         using simpler::percounter::PercounterControl;
-        if (!can_access_submission_workspace(workspace) || !async_ctx_is_deferred(ctx_) ||
+        group_ = pto2::detail::live_group(ctx_);
+        if (!can_access_submission_workspace(workspace) || !group_ ||
             ctx_.resident.image_bytes < sizeof(PercounterControl))
             return invalid();
         const auto *control = reinterpret_cast<const __gm__ PercounterControl *>(ctx_.resident.image);
@@ -88,15 +167,20 @@ private:
         const uint64_t address = reinterpret_cast<uint64_t>(workspace);
         domain_ = simpler::percounter::find_urma_binding(*control, address);
         if (!domain_ || (desc && (desc->addr != address || desc->size != domain_->workspace_bytes)) ||
-            peer >= domain_->rank_count || peer == domain_->local_rank ||
             !simpler::percounter::urma_workspace_valid(*domain_))
             return invalid();
         return true;
     }
 
     AsyncCtx &ctx_;
+    __gm__ pto2::resident::AsyncGroupData *group_{};
     const __gm__ UrmaRunBinding *domain_{};
 };
+
+inline __aicore__ bool
+wait_native_event(AsyncCtx &ctx, const pto::comm::AsyncSession &session, const pto::comm::AsyncEvent &event) {
+    return PercounterRequestAdapter(ctx).wait(session, event);
+}
 
 }  // namespace simpler::urma
 #endif

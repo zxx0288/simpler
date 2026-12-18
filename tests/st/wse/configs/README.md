@@ -49,3 +49,20 @@ Repository regression entry:
 python -m pytest tests/st/wse/host_build_graph/test_hardware_profile.py \
   --platform wsesim --device 0 --max-parallel 1 --require-pto-isa
 ```
+
+DSv4.1 cases, including full-size Q `routes_default`, use this 30-Core model.
+Four Devices provide 120 resident owners. The default eight query rows follow
+the 8×15 LI groups: each query owns three adjacent columns, and stripe rank
+walks down a column before the next column. Owner `o` on the full die maps to
+Device and Core `divmod(o, 30)`. An 8-Core or 80-Core scope uses
+`(o % 4, o // 4)`. Leave `DSV41_PROFILE` unset so the fixture builds this
+configuration. A supplied profile must match its hardware and binary hashes.
+
+```bash
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/q \
+  --platform wsesim --manual include --runtime host_build_graph --device 0-3 \
+  --basetemp /tmp/wse-q-pytest
+```
+
+The Q runner verifies Core29 is available and Core30 is rejected. Other
+DSv4.1 operator cases select the same 30-Core profile.

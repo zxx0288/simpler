@@ -18,7 +18,7 @@ IDENTITY = (
     "owner_instance_id",
     "host_pid",
     "run_id",
-    "run_epoch",
+    "barrier_file",
     "endpoint_dispatch_id",
     "pipeline_generation",
     "pipeline_slot",
@@ -80,6 +80,8 @@ def _dispatch_rows(source, header, path, issue):
                 "member_count",
                 "group_id",
                 "group_generation",
+                "group_root_device",
+                "group_device_count",
                 "epoch",
                 "phase",
             }
@@ -90,7 +92,7 @@ def _dispatch_rows(source, header, path, issue):
             yield row
 
 
-def read_records(directory, *, device=None, capture_id=None, run_epoch=None, folders=None):
+def read_records(directory, *, device=None, capture_id=None, barrier_files=None, folders=None):
     rows, issues, headers = [], [], {}
 
     def issue(status, path, message):
@@ -100,6 +102,7 @@ def read_records(directory, *, device=None, capture_id=None, run_epoch=None, fol
         paths = sorted(capture_files(directory, "wse_barriers.*.jsonl"))
     else:
         paths = [p for folder in folders for p in sorted(folder.glob("wse_barriers.*.jsonl"))]
+    paths = [path for path in paths if barrier_files is None or path.name in barrier_files]
     seen_folders = set()
     for path in paths:
         source = _read_source(path, issue)
@@ -112,13 +115,14 @@ def read_records(directory, *, device=None, capture_id=None, run_epoch=None, fol
             continue
         if device is not None and header["device_id"] != device:
             continue
-        if header.get("version") != 1 or header.get("clock") != "CLOCK_MONOTONIC":
-            issue("mismatched", path, "unsupported barrier recording or clock")
+        if header.get("version") != 2 or header.get("clock") != "CLOCK_MONOTONIC":
+            issue("mismatched", path, "expected barrier v2 and CLOCK_MONOTONIC; recapture with the current runtime")
             continue
         if capture_id is not None and header.get("capture_id") != capture_id:
             issue("mismatched", path, "barrier belongs to another capture")
             continue
-        if run_epoch is not None and header["run_epoch"] != run_epoch:
+        if header["barrier_file"] != path.name:
+            issue("mismatched", path, "barrier header names a different recording")
             continue
         key = dispatch(header)
         if key in headers:
@@ -133,6 +137,8 @@ def read_records(directory, *, device=None, capture_id=None, run_epoch=None, fol
         headers[key] = header
         seen_folders.add(path.parent)
         rows.extend(_dispatch_rows(source, header, path, issue))
+    for missing in set(barrier_files or ()) - {header["barrier_file"] for header in headers.values()}:
+        issue("incomplete", missing, "missing barrier recording for this PE trace")
     for folder in folders or ():
         if folder not in seen_folders:
             issue("incomplete", folder, "missing barrier recording for this dispatch")
@@ -141,7 +147,7 @@ def read_records(directory, *, device=None, capture_id=None, run_epoch=None, fol
 
 def _member_errors(arrival, release, kernel, last):
     errors = []
-    if release and (endpoint(release) != endpoint(arrival) or release["block_idx"] != arrival["block_idx"]):
+    if release and (kernel_key(release) != kernel_key(arrival)):
         errors.append("barrier endpoint or Block changed")
     if release and last and release["monotonic_ns"] < last["monotonic_ns"]:
         errors.append("release precedes last arrival")
@@ -168,6 +174,8 @@ def _match_kernels(kernels, observed, chip, issues):
     seen = set()
     for key, (begin, end) in list(kernels.items()):
         pe = tuple(begin[k] for k in ("task_id", "block_idx", "core_id", "pe_id"))
+        if chip:
+            pe = (*pe, begin["barrier_file"])
         intervals = observed_by_pe.get(pe, [])
         first, last = begin["monotonic_ns"], end["monotonic_ns"]
         # The chip interval encloses the barrier recorder; both enclose the instrumented invocation.
@@ -186,7 +194,21 @@ def _match_kernels(kernels, observed, chip, issues):
         issues.append({"status": "incomplete", "message": f"missing barrier evidence for {missing} observed kernels"})
 
 
-def associate(rows, issues, *, observed=None, chip=False):
+def _group_membership_errors(events, arrivals, membership, key):
+    if events[0]["kind"] != "group":
+        return []
+    errors = []
+    devices = {r["device_id"] for r in arrivals}
+    expected = events[0]["group_device_count"], events[0]["group_root_device"]
+    consistent = all((r["group_device_count"], r["group_root_device"]) == expected for r in events)
+    if not consistent or expected[0] != len(devices) or len(set(membership)) != len(membership):
+        errors.append({"status": "incomplete", "message": f"incomplete physical Device membership: {key}"})
+    if devices and expected[1] != min(devices):
+        errors.append({"status": "mismatched", "message": f"wrong Group root Device: {key}"})
+    return errors
+
+
+def associate(rows, issues, *, observed=None, chip=False, include_domain=True):
     bounds, rounds = defaultdict(dict), defaultdict(list)
     for row in rows:
         if row["kind"] == "kernel":
@@ -196,9 +218,14 @@ def associate(rows, issues, *, observed=None, chip=False):
             pair[row["phase"]] = row
         elif row["phase"] in {"arrive", "release", "ready"}:
             binding = row["block_idx"] if row["kind"] == "block" else row["group_id"]
-            rounds[dispatch(row), row["kind"], row["task_id"], binding, row["group_generation"], row["epoch"]].append(
-                row
-            )
+            if row["kind"] == "group" and row["group_device_count"] > 1:
+                if not include_domain:
+                    continue
+                parent = tuple(row[k] for k in ("owner_instance_id", "run_id", "task_slot", "group_size"))
+                key = parent, "group", row["group_root_device"], binding, row["group_generation"], row["epoch"]
+            else:
+                key = dispatch(row), row["kind"], row["task_id"], binding, row["group_generation"], row["epoch"]
+            rounds[key].append(row)
     kernels = {}
     for key, pair in bounds.items():
         if set(pair) != {"begin", "end"} or pair["end"]["monotonic_ns"] < pair["begin"]["monotonic_ns"]:
@@ -224,6 +251,9 @@ def associate(rows, issues, *, observed=None, chip=False):
         if not valid:
             issues.append({"status": "incomplete", "message": f"missing or duplicate barrier member: {key}"})
         membership = tuple(endpoint(by_rank[r]) for r in sorted(by_rank))
+        group_errors = _group_membership_errors(events, arrivals, membership, key)
+        valid &= not group_errors
+        issues.extend(group_errors)
         binding = key[:-1]
         if binding in memberships and memberships[binding] != membership:
             valid = False

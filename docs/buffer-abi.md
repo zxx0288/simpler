@@ -155,8 +155,12 @@ its mapping while preparing its MAP arguments, alongside native H2D handling.
 Outer arguments need no MAP declaration. Callback-created views of owned shared
 Host backing are supported; each child resolves its own Device address. Multiple
 backings and overlapping calls are supported, including first-time mappings,
-with parent-owned lifetime and coordinated cleanup. L3 HBG, L4+, remote workers, Host compute leaves, borrowed L2 contexts
-and unresolved native ChipWorker execution reject MAP. See the
+with parent-owned lifetime and coordinated cleanup. Direct MPI supports MAP on
+a same-host A3 TMR L3-to-L2 edge with an imported shared FD. Locality is
+relative to the immediate parent, including a nested L3. Cross-host edges,
+L3 HBG, L4-to-L3, Host compute leaves, borrowed L2 contexts and unresolved
+native ChipWorker execution reject MAP. L3 HBG accepts HOST/NONE control
+views. TMR requires H2D or an eligible MAP for Host inputs. See the
 [L3 shared-table contract](design/a5-host-ddr.md#l3-shared-tables).
 
 MAP supports callable IN / OUT / INOUT and ordinary TensorArgType grant checks.
@@ -210,9 +214,10 @@ Device readers use the staged address. This lets repeated small inputs reuse
 storage without creating an RTS capture stream and model for each bind.
 HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
 orchestration returns UNSUPPORTED for it. Invalid location/transfer pairs return
-INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires canonical
-row-major strides and zero `ChipTensor.start_offset`, including for OUT arguments:
-the binders allocate and copy `numel * element_size` bytes from `buffer.addr`,
+INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires
+contiguous storage and zero `ChipTensor.start_offset`, including for OUT arguments.
+Any positive stride on a size-one dimension describes the same packed bytes.
+The binders allocate and copy `numel * element_size` bytes from `buffer.addr`
 without packing strided views or rebasing an element offset. Unsupported HOST
 layouts return UNSUPPORTED in the same whole-call preflight. Overlapping HOST/H2D
 views are also rejected when either callable parameter may write: independent
@@ -225,7 +230,8 @@ HBG registers HOST/NONE view bounds before copying any tensor. `get_tensor_data`
 reads only HOST/NONE IN/INOUT, and `set_tensor_data` writes only HOST/NONE
 OUT/INOUT. Before importing a public HOST/NONE argument, each chip entry also
 checks that its Buffer grant covers the callable direction; a weaker TaskArgs
-tag cannot authorize additional host writes. Strided HOST/NONE views are accepted without packing. Overlapping
+tag cannot authorize additional host writes. Strided HOST/NONE views retain their strides. Direct MPI transfers only
+the addressed elements when staging a copy and skips gaps on writeback. Overlapping
 HOST/NONE views with a writer are rejected. Empty views bind but have no readable
 or writable elements. Bind does not create a device allocation for these views.
 
@@ -239,9 +245,9 @@ device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
-Remote protocol v6
-represents only legacy location defaults: its encoder rejects other per-call
-requests before emitting a payload instead of silently dropping them.
+Remote protocol v10 represents location defaults and carries transfer metadata
+for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
+L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses
 byte 70 for the request. Local endpoints must use the same build, as for every
 existing layout change. ChipTensor remains a transitional materialized ABI carrier,
@@ -264,7 +270,13 @@ chip runtime, so neither an L3 builder nor an L2 caller has anything to put ther
 they live on `simpler::{hbg,tmr}::Tensor`, which `Runtime::set_orch_args` adopts
 each argument into. The same goes for `is_contiguous` and `extent_elem_cache`:
 derived from `shapes`/`strides`, and cached only where a hot path reads them per
-task.
+task. Contiguity follows PyTorch's rule for nonempty tensors: dimensions of
+size one do not constrain their stride. For example, shape `(64, 1)` with
+strides `(1, 64)` is contiguous and permits a zero-copy runtime reshape;
+strides `(2, 64)` still describe gapped storage. The boundary descriptor and
+runtime caches use the same rule. HBG graph images, TMR tensor copies, and
+TensorMap entries preserve the original strides and element extent. An explicit
+reshape computes row-major strides for the new shape.
 
 So a merged struct would carry ~70 B that the AICore never reads, in a type whose
 size is pinned at two cache lines precisely because the scheduler walks it per
@@ -331,7 +343,13 @@ A Tensor view for a chip task inherits the device buffer or window's identity.
 At L3, submit it to the child that owns the handle. Two WSE children sharing
 physical GM each query their own handle for that GM.
 
-`create_buffer` uses POSIX shared memory. After direct A5 L2 initialization,
+On Linux, an initialized Direct MPI Worker creates ordinary Host Buffers
+with anonymous `memfd` storage (`SHARED_FD_SLICE`). A same-host child
+imports the descriptor on demand. Across hosts, each task carries a copy
+with the requested access. Explicit named Host exports and ordinary POSIX
+shared-memory allocations on the local path use `POSIX_SHM`.
+
+After direct A5 L2 initialization,
 a top-level A5 `tensormap_and_ringbuffer` L3 Worker starts chip children in
 new interpreters and uses explicit shared inputs. Managed intermediates use
 `SHARED_FD_SLICE` for these children, and `FORK_SHM` for forked chip children.
@@ -371,6 +389,13 @@ internal wire callers. Both use the same geometry validator.
 negative step are unsupported, and a singleton dimension's stride is never
 normalized away. `byte_offset` is a **byte** offset and must be a multiple of the
 dtype size.
+
+HBG and TMR argument dumps preserve the original strides and record
+`is_contiguous` as a required JSON boolean for each tensor. Core Swimlane reads
+both fields from the manifest. Its replay generator uses the TMR descriptor
+layout, where the flag is at byte 42. The HBG descriptor has the flag at byte 39.
+The HBG tests cover the exported metadata and payload, and the TMR tests also
+check the generated replay descriptor arguments.
 
 ## Submitting a task
 
@@ -481,8 +506,8 @@ gates, or keys on it.
 
 | Backend | Materializes to | `body` must be | Used for |
 | ------- | --------------- | -------------- | -------- |
-| `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | `create_buffer` |
-| `SHARED_FD_SLICE` | an allocation-bounded view of a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
+| `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | named Host exports and local POSIX buffers |
+| `SHARED_FD_SLICE` | a view of an anonymous memory file or a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | Linux Direct MPI `create_buffer` and `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |
@@ -659,3 +684,38 @@ failed calls. The source context token is also invalidated after these errors.
 Such registrations remain unusable for close/reuse; discarding
 a handle or resetting the device is not reported as proof by this API. Worker
 close drains unawaited successful runs, but may also reset the device it owns.
+
+### Native storage owners
+
+`Worker.register_device_storage` adds a native lifetime to a direct L2 source
+on borrowed A2/A3 onboard contexts. Build the adapter against the same
+`src/common/worker/native_storage.h` as the extension. Supply a named
+`simpler.NativeStorage` capsule pointing to an immutable `SimplerNativeStorage`.
+The producer holds one live reference while the capsule exists. It guarantees
+the actual allocation, stable address, callback code lifetime and a unique
+context generation matching `Worker.init`. The Worker checks the process,
+device, generation, exact base and full byte count. Derive views from the
+returned Buffer; do not register an interior pointer or resize the backing.
+
+Registration retains an independent native reference. Rejected adoption drops
+that reference. Retain and release are infallible, thread-safe native operations;
+they must not call Python, take the GIL or reenter the allocator. The allocator
+counts the registered capacity in committed bytes. Full native borrow coverage
+of both runs is necessary but does not guarantee joined launch.
+
+Close the source in the current borrowed context after its last run retires,
+before closing the Worker. A busy release leaves the same registration available
+for retry. Successful release drops the Worker's reference. If it is the last
+reference, the producer's release callback may free the allocation. Retain a
+separate owner reference if the allocation must survive close.
+Each registration has a native receipt independent of its address. An interrupted
+registration rolls back by identity even if the source lock or operation lease
+exits before the caller receives the Buffer. If rollback is busy, the Worker holds
+the range without admitting uses and retries cleanup on overlapping registration.
+Release revokes submission before calling the allocator. Only a confirmed busy
+or context refusal restores use. After interruption, retry `close()` on the same
+handle: a completed release never frees the address again. An unconfirmed release
+blocks use and reuse until the native release callback confirms cleanup.
+Normal Worker teardown drains outstanding runs and sweeps remaining owners.
+Fatal device abandonment is not a release receipt; it can strand references
+rather than invoke callbacks on an unsafe device.

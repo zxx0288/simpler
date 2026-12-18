@@ -82,7 +82,6 @@ def test_kernel_validation(st_platform, st_device_ids, tmp_path, capfd, core_typ
         task_args, _ = _build_l2_ref_args(args, [D.OUT], worker)
         worker.init()
         config = CallConfig()
-        config.aicpu_thread_num = 2
         config.enable_chip_swimlane = 0
         started = time.monotonic()
         if code:
@@ -148,7 +147,6 @@ def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index):
         task_args, _keepalive = _build_l2_ref_args(args, [D.IN, D.OUT], worker)
         worker.init()
         config = CallConfig()
-        config.aicpu_thread_num = 2
         config.enable_chip_swimlane = 0
         if 0 <= index < 129280:
             worker.run(handle, task_args, config)
@@ -159,12 +157,9 @@ def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index):
         assert args.output.item() == 77
     finally:
         worker.close()
-    # The failure can reach the caller before the Host finishes logging the epoch.
+    # The failure can reach the caller before the host finishes logging the diagnostic.
     out, err = capfd.readouterr()
-    pattern = (
-        rf"Kernel validation: code=106 task=0x[0-9a-f]+ func=219 block=0 arg=0 value={index} range=\[0,129280\)"
-        r" epoch=[1-9]\d*"
-    )
+    pattern = rf"Kernel validation: code=106 task=0x[0-9a-f]+ func=219 block=0 arg=0 value={index} range=\[0,129280\)"
     match = re.search(pattern, out + err)
     assert match, out + err
     print(match.group())

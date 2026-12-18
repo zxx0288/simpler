@@ -48,7 +48,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -122,9 +121,9 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
-extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, PipelineContract *out) {
+extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
     if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    if (config == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (const int rc = validate_program_runtime_env_impl(runtime_env); rc != 0) return rc;
     // Retained preparations keep the heap allocation alive, while caller
     // ordering permits eager executions and recorded replays to reuse its contents.
     *out = *get_pipeline_contract();
@@ -180,10 +179,7 @@ extern "C" int args_dump_capture_supported_impl(void) {
     return 1;
 }
 
-// RuntimeEnv (call_config.h) is the cross-runtime ABI for per-ring config and
-// carries RUNTIME_ENV_RING_COUNT slots, shared with tensormap_and_ringbuffer.
-// host_build_graph keeps one task table and reads slot 0, so it only needs the ABI
-// to carry at least one.
+// HBG uses the first entry of the worker's capacity arrays.
 static_assert(RUNTIME_ENV_RING_COUNT >= 1, "RuntimeEnv must carry the slot host_build_graph reads");
 
 // Host monotonic clock, shared with the record pool so spans and records can be
@@ -329,60 +325,22 @@ static void record_bind_phase(
     );
 }
 
-// The ring sizes were once settable process-wide through PTO2_RING_TASK_WINDOW /
-// PTO2_RING_HEAP. They are per task now, through CallConfig.runtime_env, and
-// nothing reads those names. Exporting one is therefore a silent
-// misconfiguration -- the run takes the compile-time default and the requested
-// sizing appears nowhere -- so it is reported once per bind.
-static void warn_on_retired_ring_env() {
-    static constexpr const char *kRetired[] = {"PTO2_RING_TASK_WINDOW", "PTO2_RING_HEAP"};
-    for (const char *name : kRetired) {
-        if (std::getenv(name) != nullptr) {
-            LOG_WARN("%s is no longer read; size the rings per task via CallConfig.runtime_env", name);
-        }
-    }
-}
-
-// A RuntimeEnv knob array points into the #pragma pack(1) wire struct
-// (call_config.h), so its uint64_t entries are only byte-aligned — runtime_env
-// sits at offset 28 in CallConfig (after 7 int32_t), i.e. 4-byte but not 8-byte
-// aligned. Reading them as `base[idx]` is an unaligned 8-byte load: UB, and fatal
-// under UBSan (-fsanitize=alignment). Copy the bytes out instead. A null base
-// means "no per-task overrides" -> 0 (unset).
-static uint64_t read_ring_override(const uint64_t *base, int idx) {
+// Bind can receive packed arrays. Copy the first entry without assuming alignment.
+static uint64_t read_ring_override(const uint64_t *base) {
     if (base == nullptr) {
         return 0;
     }
     uint64_t value;
-    std::memcpy(&value, base + idx, sizeof(value));
+    std::memcpy(&value, base, sizeof(value));
     return value;
 }
 
-// ring_task_window points at the first slot of a per-ring array in the RuntimeEnv
-// wire struct (0 = unset); hbg keeps one task table and reads slot 0. A per-task
-// entry wins over the compile-time default, and there is nothing between them.
 static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64_t *task_capacity) {
-    *task_capacity = CHIP_DEFAULT_GRAPH_TASKS;
+    const uint64_t override_value = read_ring_override(ring_task_window);
+    *task_capacity = override_value == 0 ? CHIP_DEFAULT_GRAPH_TASKS : override_value;
 
-    warn_on_retired_ring_env();
-
-    const uint64_t override_value = read_ring_override(ring_task_window, 0);
-    if (override_value != 0) {
-        *task_capacity = override_value;
-    }
-
-    // Any positive count is usable: a task id indexes its slot directly, so no slot
-    // lookup masks with this value. The power-of-two, >= 4 requirement belongs to
-    // tensormap_and_ringbuffer, which does mask there, and is enforced in that
-    // runtime's own resolve; neither the RuntimeEnv setter nor Worker.run constrains
-    // the value, so this bound is the only one a ring_task_window passes through.
-    //
-    // The upper bound is the one place a task id IS masked: a sub-task's id carries
-    // its modular task's local id in a fixed-width parent field, and that mint masks
-    // rather than fails, so a count past the field would truncate a parent silently.
-    // The shared-memory limit below is the tighter of the two in practice -- a slot
-    // costs kilobytes, so INT32_MAX bytes runs out first -- which makes this a guard
-    // that should never be the one to fire rather than a cap anyone meets.
+    // A sub-task encodes its parent in a fixed-width field. A larger table
+    // could silently truncate the parent id.
     if (*task_capacity < 1 || *task_capacity > static_cast<uint64_t>(TaskId::GLOBAL_TASK_MAX_NUM)) {
         LOG_ERROR(
             "ring_task_window=%" PRIu64 " must be in [1, %d]: a modular task's local id has to fit the parent field "
@@ -405,6 +363,25 @@ static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64
     }
 
     return true;
+}
+
+static bool resolve_graph_heap_capacity(const uint64_t *ring_heap, uint64_t *heap_capacity) {
+    const uint64_t override_value = read_ring_override(ring_heap);
+    *heap_capacity = override_value == 0 ? 256ULL * 1024 * 1024 : override_value;
+    if (*heap_capacity < 1024 || *heap_capacity > MAX_HEAP_CAPACITY) {
+        LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
+        return false;
+    }
+    return true;
+}
+
+extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) {
+    uint64_t task_capacity, heap_capacity;
+    if (runtime_env == nullptr || !resolve_graph_task_capacity(runtime_env->ring_task_window, &task_capacity) ||
+        !resolve_graph_heap_capacity(runtime_env->ring_heap, &heap_capacity)) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    return 0;
 }
 
 static int32_t read_runtime_status(const Runtime *runtime, const HostApi *api, SharedMemoryHeader *host_header) {
@@ -825,9 +802,16 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     return total_tasks;
 }
 
+// Even empty packed buffers need a base to rebase onto. The last buffer's
+// accesses may extend into the padding up to the arena's next alignment boundary.
+uint64_t required_heap_span(uint64_t bytes) {
+    return CHIP_ALIGN_UP(std::max<uint64_t>(bytes, CHIP_ALIGN_SIZE), DeviceArena::kDefaultBaseAlign);
+}
+
 int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, RuntimeContext *rt, uint64_t sm_size,
-    uint64_t task_capacity, void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
+    uint64_t task_capacity, uint64_t heap_capacity, void *host_orch_func_ptr, const ChipTaskArgs &orch_l2,
+    HostPreparePlan &plan
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1024,9 +1008,13 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    // A Graph execution tail can end between arena alignment boundaries.
+    // Test the raw fallback against the same span bind will commit.
+    const uint64_t raw_required_bytes = required_heap_span(orchestrator.task_allocator.heap_used_bytes());
     simpler::hbg::HeapPlanStats heap_stats;
     if (!simpler::hbg::plan_and_rewrite_host_heap(
-            orchestrator, total_tasks, {/*respect_early_dispatch=*/true}, &heap_stats
+            orchestrator, total_tasks, simpler::hbg::HeapPlanOptions::for_bind(raw_required_bytes, heap_capacity),
+            &heap_stats
         )) {
         LOG_ERROR("host-orch: failed to plan the tensor heap");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1082,31 +1070,19 @@ int32_t run_host_orchestration(
     // configured fixed capacity before committing any device heap or image.
     // The compact shared-memory image is the only per-run tail in the device
     // arena. GraphExecution is initialized later in each outer Graph heap.
-    // A graph whose every output is caller-owned allocates nothing, but its tasks
-    // still carry the window's base as their zero-length packed buffer, so the
-    // region has to exist for that address to be rebasable. Asking for 0 would
-    // release it and leave acquire_pooled_gm_heap with nothing to return.
-    //
-    // Rounded up to the region's base alignment: the committed span then ends on the
-    // same boundary it starts on, so an access at the tail of the last packed buffer
-    // stays inside the region even when its width exceeds the bytes that buffer
-    // asked for.
-    const uint64_t heap_bytes = CHIP_ALIGN_UP(
-        std::max<uint64_t>(heap_stats.planned_heap_bytes, CHIP_ALIGN_SIZE), DeviceArena::kDefaultBaseAlign
-    );
     plan.host_sm = host_sm;
     plan.sm_size = sm_size;
     plan.task_capacity = task_capacity;
-    plan.heap_bytes = heap_bytes;
+    plan.heap_bytes = required_heap_span(heap_stats.planned_heap_bytes);
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
-        " estimated_host_bytes=%" PRIu64 " fallback=%u",
+        " estimated_host_bytes=%" PRIu64 " fallback=%u placement_cache_hit=%u",
         total_tasks, heap_stats.buffer_count, heap_stats.reused_buffer_count, heap_stats.raw_heap_bytes,
         heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.estimated_host_bytes,
-        heap_stats.fell_back_to_raw ? 1u : 0u
+        heap_stats.fell_back_to_raw ? 1u : 0u, heap_stats.placement_cache_hit ? 1u : 0u
     );
     LOG_INFO(
         "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " plan_us=%" PRIu64
@@ -1128,8 +1104,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         void *staging = nullptr;
         size_t capacity = 0;
         api->get_retained_temp_buffer(&staging, &capacity);
-        // Device addresses are baked into the callback's graph. Its stamped
-        // slot excludes trim, so this is a current-epoch reference, never a grow.
+        // The saved graph embeds device addresses, so its staging must stay in place across retries.
         if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
         const int rc = api->acquire_retained_temp(plan->staging_bytes, &staging, &capacity);
         if (rc != 0) {
@@ -1370,10 +1345,8 @@ extern "C" int bind_callable_to_runtime_impl(
     if (!resolve_graph_task_capacity(ring_task_window, &task_capacity)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const uint64_t heap_override = read_ring_override(ring_heap, 0);
-    const uint64_t heap_capacity = heap_override == 0 ? 256ULL * 1024 * 1024 : heap_override;
-    if (heap_capacity < 1024 || heap_capacity > MAX_HEAP_CAPACITY) {
-        LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
+    uint64_t heap_capacity = 0;
+    if (!resolve_graph_heap_capacity(ring_heap, &heap_capacity)) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
 
@@ -1572,7 +1545,8 @@ extern "C" int bind_callable_to_runtime_impl(
         ChipTaskArgs orch_l2;
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
-            runtime, api, tensor_access, &orch_rt, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan
+            runtime, api, tensor_access, &orch_rt, sm_size, task_capacity, heap_capacity, host_orch_func_ptr, orch_l2,
+            *plan
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

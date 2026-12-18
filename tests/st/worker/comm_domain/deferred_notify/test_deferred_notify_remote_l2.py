@@ -8,16 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Run the deferred notification scene across local and remote L2 workers."""
 
-import importlib.util
 import json
-import os
-import shutil
 import time
 from contextlib import contextmanager
 
 import pytest
 import torch
-from simpler.mpi_direct_supervisor import _detect_launcher_family, run_supervisor
+from simpler.mpi_direct_supervisor import run_supervisor
 from simpler.remote_l3_protocol import ControlName
 from simpler.remote_l3_session import get_inner_handle
 from simpler.startup_preparation import NodeStartupHook
@@ -26,12 +23,12 @@ from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
 from simpler_setup.torch_interop import make_tensor_arg
+from tests.st.worker.comm_domain import fabric
 from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify as local_scene
 from tests.st.worker.comm_domain.failed_notify.test_failed_notify import build_callable as build_fault_callable
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _PROFILE = "a3-fabric-v1"
-_STANDALONE_MPI_SKIP = "standalone Direct MPI requires MPICH and mpi4py"
 
 
 @scene_level(SceneTestLevel.NETWORK1)
@@ -39,10 +36,19 @@ _STANDALONE_MPI_SKIP = "standalone Direct MPI requires MPICH and mpi4py"
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
+@pytest.mark.direct_mpi
 def test_deferred_notify_local_and_remote_l2(
-    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs, capfd
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    capfd,
+    require_mpi,
+    network1_mpi,
 ):
-    worker = _network_worker(st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids)
+    require_mpi(native=True, default_mpich=True)
+    worker = _network_worker(st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, network1_mpi)
     try:
         _run_deferred_notify(worker, list(range(local_scene.NRANKS)), st_platform)
     finally:
@@ -61,14 +67,8 @@ def test_deferred_notify_local_and_remote_l2(
             print(json.dumps({"mpi_direct_cleanup": report}))
 
 
-def _network_worker(platform, device_ids, peer, remote_device_ids):
-    _require_standalone_mpi()
-    local_host = os.environ.get("NETWORK1_LOCAL_IP")
-    if not local_host:
-        pytest.skip("NETWORK1_LOCAL_IP is required for standalone Worker.init()")
-    mpi_python = os.environ.get("NETWORK1_MPI_PYTHON")
-    if not mpi_python:
-        pytest.skip("NETWORK1_MPI_PYTHON is required for the per-host MPI rank environment")
+def _network_worker(platform, device_ids, peer, remote_device_ids, network1_mpi):
+    local_host, mpi_python = network1_mpi
     remote_host = peer.endpoint.rsplit(":", 1)[0]
     return Worker(
         level=3,
@@ -89,8 +89,15 @@ def _network_worker(platform, device_ids, peer, remote_device_ids):
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
 @pytest.mark.manual(["a2a3"])
-def test_deferred_notify_producer_failure(st_platform, st_device_ids, tmp_path, monkeypatch, capfd):
-    _require_standalone_mpi()
+@pytest.mark.direct_mpi
+@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.parametrize("retained", [True, False], ids=["retained", "run"])
+def test_deferred_notify_producer_failure(
+    st_platform, st_device_ids, tmp_path, monkeypatch, capfd, require_mpi, retained
+):
+    require_mpi(native=True, default_mpich=True)
+    if st_platform == "a2a3":
+        fabric.require_a3_fabric(st_device_ids[0])
     worker = Worker(
         level=3,
         platform=st_platform,
@@ -98,7 +105,7 @@ def test_deferred_notify_producer_failure(st_platform, st_device_ids, tmp_path, 
         device_ids=st_device_ids,
         remote_session_timeout_s=30,
     )
-    _run_deferred_notify_failure(worker, st_platform, tmp_path, monkeypatch, capfd)
+    _run_deferred_notify_failure(worker, st_platform, tmp_path, monkeypatch, capfd, retained=retained)
 
 
 @scene_level(SceneTestLevel.NETWORK1)
@@ -107,6 +114,7 @@ def test_deferred_notify_producer_failure(st_platform, st_device_ids, tmp_path, 
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.manual
+@pytest.mark.direct_mpi
 def test_deferred_notify_remote_producer_failure(
     st_platform,
     st_device_ids,
@@ -116,23 +124,19 @@ def test_deferred_notify_remote_producer_failure(
     tmp_path,
     monkeypatch,
     capfd,
+    require_mpi,
+    network1_mpi,
 ):
-    worker = _network_worker(st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids)
+    require_mpi(native=True, default_mpich=True)
+    worker = _network_worker(st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, network1_mpi)
     _run_deferred_notify_failure(worker, st_platform, tmp_path, monkeypatch, capfd)
 
 
-def _require_standalone_mpi():
-    launcher = shutil.which("mpirun")
-    if launcher is None or importlib.util.find_spec("mpi4py") is None or _detect_launcher_family(launcher) != "mpich":
-        pytest.skip(_STANDALONE_MPI_SKIP)
-
-
-def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd):
+def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd, *, retained=True):
     domains = []
     output = [torch.full((16,), 0x55555555, dtype=torch.int32).share_memory_() for _ in range(2)]
     handle = worker.register(build_fault_callable(platform, tmp_path))
     config = CallConfig()
-    config.aicpu_thread_num = 3
     config.enable_chip_swimlane = 0
 
     def allocate(orch, _args, _config):
@@ -142,11 +146,14 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
                 members=[0, 1],
                 window_size=4096,
                 buffers=[CommBufferSpec("signals", "uint32", 32, 128)],
-                retain_after_run=True,
+                retain_after_run=retained,
             )
         )
 
     def exchange(orch, _args, cfg):
+        if not retained:
+            allocate(orch, _args, cfg)
+        domain = domains[0]
         tasks = []
         for rank in range(2):
             orch.copy_to_domain(domain, rank, bytes(128), buffer="signals")
@@ -168,34 +175,47 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
         try:
             result = control(node, command, payload, **options)
         except RuntimeError as error:
-            release_steps.append((command, str(error)))
+            release_steps.append((node, command, str(error)))
             raise
-        release_steps.append((command, None))
+        release_steps.append((node, command, None))
         return result
 
     monkeypatch.setattr(worker, "_global_domain_control", record_reclamation)
     reclamation_unknown = False
     try:
         worker.init()
-        worker.run(allocate)
-        domain = domains[0]
+        if retained:
+            worker.run(allocate)
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="finalize_native_run failed with code -106"):
-            with domain.request():
+        # CANN can surface an AICPU exception before the kernel status.
+        # Require both device diagnostics below even when the Host sees 507018.
+        status = "-106" if platform.endswith("sim") else "(?:-106|507018)"
+        with pytest.raises(RuntimeError, match=rf"finalize_native_run failed with code {status}\b"):
+            if retained:
+                with domains[0].request():
+                    worker.run(exchange, config=config)
+            else:
                 worker.run(exchange, config=config)
+        domain = domains[0]
         elapsed = time.monotonic() - started
         assert all(torch.all(tensor == 0x55555555) for tensor in output)
         assert domain.released, "failed run did not retire its communication domain"
         reclamation_unknown = not domain.freed
+        assert len(release_steps) == (2 if reclamation_unknown else 4), release_steps
+        assert {(node, command) for node, command, _ in release_steps[:2]} == {
+            (node, ControlName.UNMAP_DOMAIN) for node in (0, 1)
+        }
         if reclamation_unknown:
-            assert [command for command, _ in release_steps] == [ControlName.UNMAP_DOMAIN] * 2, release_steps
-            failures = [message for _, message in release_steps if message is not None]
+            failures = [message for _, _, message in release_steps if message is not None]
             assert failures and all(
                 " control sequence=" in message and ("unconfirmed" in message or "confirmed quiescence" in message)
                 for message in failures
             ), failures
         else:
-            assert release_steps == [(ControlName.UNMAP_DOMAIN, None)] * 2 + [(ControlName.RELEASE_DOMAIN, None)] * 2
+            assert all(error is None for _, _, error in release_steps), release_steps
+            assert {(node, command) for node, command, _ in release_steps[2:]} == {
+                (node, ControlName.RELEASE_DOMAIN) for node in (0, 1)
+            }
     finally:
         try:
             worker.close()
@@ -203,7 +223,8 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
             if not reclamation_unknown:
                 raise
     captured = capfd.readouterr()
-    assert "runtime_status=-108" in captured.out + captured.err, captured.out + captured.err
+    evidence = captured.out + captured.err
+    assert "runtime_status=-106" in evidence and "runtime_status=-108" in evidence, evidence
     reports = [
         json.loads(line)["mpi_direct_cleanup"]
         for line in captured.out.splitlines()
@@ -211,8 +232,11 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
     ]
     l2_reports = [report for report in reports if report["role"] == "L2"]
     assert len(l2_reports) == 2 and all(report["command"] == "observed" for report in l2_reports), reports
+    assert {report["worker_id"] for report in l2_reports} == {0, 1}, reports
     if reclamation_unknown:
         assert any(report["cleanup"] == "failed" for report in l2_reports), reports
+    else:
+        assert all(report["cleanup"] == "succeeded" for report in l2_reports), reports
     print(f"Peer cancellation retired the run in {elapsed:.3f}s; domain release confirmed={not reclamation_unknown}")
 
 
@@ -344,7 +368,6 @@ def _nested_controller(context):
 
 
 def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=None, python_executable=None):
-    _require_standalone_mpi()
     topology = tmp_path / "nested-deferred-notify.json"
     topology.write_text(
         json.dumps(
@@ -388,10 +411,14 @@ def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=No
 
 @scene_level(SceneTestLevel.NODE)
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
-@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_STANDALONE_MPI_SKIP)
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
-def test_nested_deferred_notify(st_platform, st_device_ids, tmp_path):
+@pytest.mark.direct_mpi
+@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+def test_nested_deferred_notify(st_platform, st_device_ids, tmp_path, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    if st_platform == "a2a3":
+        fabric.require_a3_fabric(st_device_ids[0])
     _run_nested_deferred_notify(tmp_path, st_platform, "127.0.0.1", st_device_ids)
 
 
@@ -400,6 +427,7 @@ def test_nested_deferred_notify(st_platform, st_device_ids, tmp_path):
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
+@pytest.mark.direct_mpi
 def test_nested_deferred_notify_remote(
     st_platform,
     st_device_ids,
@@ -407,11 +435,11 @@ def test_nested_deferred_notify_remote(
     st_network1_remote_device_ids,
     st_network1_logs,
     tmp_path,
+    require_mpi,
+    network1_mpi,
 ):
-    host = os.environ.get("NETWORK1_LOCAL_IP")
-    python = os.environ.get("NETWORK1_MPI_PYTHON")
-    if not host or not python:
-        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required")
+    require_mpi(native=True, default_mpich=True)
+    host, python = network1_mpi
     peer = st_network1_peer.endpoint.rsplit(":", 1)[0]
     _run_nested_deferred_notify(
         tmp_path, st_platform, host, [*st_device_ids, *st_network1_remote_device_ids], [None, peer], python

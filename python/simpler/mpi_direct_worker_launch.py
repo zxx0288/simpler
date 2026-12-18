@@ -21,10 +21,11 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from ipaddress import IPv4Address
 from typing import Any, TypeVar
 
-from .chip_process import _pack_config
+from ._runtime_env import RuntimeEnvFields
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import _gate_recv, _gate_send
 from .mpi_direct_runtime import (
@@ -35,7 +36,13 @@ from .mpi_direct_runtime import (
     _make_hub,
     _native_progress_type,
 )
-from .mpi_direct_topology import MpiDirectTopology, _normalize_device_ips, build_l3_mpi_topology
+from .mpi_direct_topology import (
+    MpiDirectTopology,
+    _normalize_device_ips,
+    build_l3_mpi_topology,
+    direct_mpi_comm_profile,
+    supports_direct_mpi,
+)
 
 _T = TypeVar("_T")
 _mpi: Any = None
@@ -57,9 +64,12 @@ def _source_address(peer: str) -> str | None:
         return str(probe.getsockname()[0])
 
 
-def _resolve_device_placement(
-    device_ids: Sequence[int], device_ips: Sequence[str | None] | None, controller_host: str | None
-) -> tuple[str, list[tuple[str, int]]]:
+def _resolve_placement(
+    device_ids: Sequence[int],
+    device_ips: Sequence[str | None] | None,
+    controller_host: str | None,
+    subworkers: Sequence[tuple[int, str | None]],
+) -> tuple[str, list[tuple[str, int]], tuple[tuple[int, str], ...]]:
     devices = tuple(device_ids)
     if any(type(device) is not int or not 0 <= device < 2**31 for device in devices):
         raise ValueError("device_ids must contain non-negative int32 values")
@@ -67,7 +77,7 @@ def _resolve_device_placement(
     addresses = _normalize_device_ips(device_ips, len(devices))
     routes = {
         ip: _source_address(ip)
-        for ip in dict.fromkeys(addresses)
+        for ip in dict.fromkeys(addresses + tuple(ip for _, ip in subworkers))
         if ip is not None and ip != controller and not IPv4Address(ip).is_loopback
     }
     peers = {ip: source for ip, source in routes.items() if ip != source}
@@ -78,10 +88,12 @@ def _resolve_device_placement(
         if len(sources) > 1:
             raise ValueError("remote hosts use different local addresses; set controller_host explicitly")
         controller = next(iter(sources), None) or "127.0.0.1"
-    placement = [
-        (ip if ip is not None and ip in peers else controller, device) for device, ip in zip(devices, addresses)
-    ]
-    return controller, placement
+
+    def host(ip: str | None) -> str:
+        return ip if ip is not None and ip in peers else controller
+
+    placement = [(host(ip), device) for device, ip in zip(devices, addresses)]
+    return controller, placement, tuple((sub_id, host(ip)) for sub_id, ip in subworkers)
 
 
 def _timed_mpi_call(operation: str, deadline: float, call: Callable[[], _T]) -> _T:
@@ -115,10 +127,10 @@ def _finalize_mpi() -> None:
             _mpi.Finalize()
 
 
-def _init_singleton_mpi(mpi) -> None:
+def _init_singleton_mpi(mpi, platform: str) -> None:
     global _mpi, _thread_multiple  # noqa: PLW0603 -- a process has one MPI singleton lifetime
     if _mpi is None:
-        _init_mpi(mpi, 0, 1, concurrent=True)
+        _init_mpi(mpi, 0, 1, platform=platform, concurrent=True)
         _thread_multiple = mpi.Query_thread() >= mpi.THREAD_MULTIPLE
         _mpi = mpi
         atexit.register(_finalize_mpi)
@@ -153,6 +165,7 @@ class _WorkerMpiLaunch:
         controller_host: str | None,
         device_ips: Sequence[str | None] | None = None,
         *,
+        subworkers: Sequence[tuple[int, str | None]] = (),
         python_executable: str | None = None,
         l4_deployment: dict[str, Any] | None = None,
     ) -> None:
@@ -162,7 +175,7 @@ class _WorkerMpiLaunch:
             raise ValueError("mpi_python_executable must be an absolute path on every MPI host")
         self._python_executable = python_executable
         deployment = (
-            self._build_l3_deployment(config, controller_host, device_ips)
+            self._build_l3_deployment(config, controller_host, device_ips, subworkers)
             if l4_deployment is None
             else dict(l4_deployment)
         )
@@ -188,14 +201,22 @@ class _WorkerMpiLaunch:
 
     @staticmethod
     def _build_l3_deployment(
-        config: dict[str, Any], controller_host: str | None, device_ips: Sequence[str | None] | None
+        config: dict[str, Any],
+        controller_host: str | None,
+        device_ips: Sequence[str | None] | None,
+        subworkers: Sequence[tuple[int, str | None]],
     ) -> dict[str, Any]:
-        host, placement = _resolve_device_placement(config.get("device_ids", ()), device_ips, controller_host)
+        host, placement, resolved_subworkers = _resolve_placement(
+            config.get("device_ids", ()), device_ips, controller_host, subworkers
+        )
         platform = config.get("platform", "a2a3")
         runtime = config.get("runtime", "tensormap_and_ringbuffer")
-        if platform not in ("a2a3", "a2a3sim"):
-            raise ValueError("automatic MPI launch requires platform a2a3 or a2a3sim")
-        profile = "sim" if platform == "a2a3sim" else "a3-fabric-v1"
+        if not supports_direct_mpi(platform, runtime):
+            raise ValueError(
+                "automatic MPI launch requires A2/A3 with a tensor-map or host-built graph runtime "
+                "or A5 with tensormap_and_ringbuffer"
+            )
+        profile = direct_mpi_comm_profile(platform)
         if config.get("comm_profile", profile) != profile:
             raise ValueError("Worker.comm_profile does not match the MPI deployment platform")
         deployment = build_l3_mpi_topology(
@@ -205,7 +226,8 @@ class _WorkerMpiLaunch:
             runtime=runtime,
             comm_profile=profile,
             global_device_ranks=tuple(config.get("global_device_ranks", ())),
-            num_sub_workers=config.get("num_sub_workers", 0),
+            num_sub_workers=0 if subworkers else config.get("num_sub_workers", 0),
+            subworkers=resolved_subworkers,
         )
         if config.get("enable_sdma", False):
             for executor in deployment["executor_ranks"]:
@@ -217,9 +239,14 @@ class _WorkerMpiLaunch:
         config.update(platform=platform, runtime=runtime, comm_profile=profile, device_ids=(), global_device_ranks=())
         return deployment
 
-    def set_prewarm_config(self, config) -> None:
-        if config is not None:
-            self._deployment["prewarm_config"] = _pack_config(config)
+    def set_runtime_env(self, runtime_env) -> MpiDirectTopology:
+        capacities = RuntimeEnvFields.from_env(runtime_env) if runtime_env is not None else None
+        executors = tuple(
+            replace(spec, runtime_env=capacities) if spec.device_ids else spec for spec in self.topology.executors
+        )
+        self.topology = replace(self.topology, executors=executors)
+        self._deployment["executor_ranks"] = [spec.to_dict() for spec in executors]
+        return self.topology
 
     def check_startup_capabilities(self) -> None:
         with _mpi_lock:
@@ -257,7 +284,7 @@ class _WorkerMpiLaunch:
         global _restart_required  # noqa: PLW0603 -- a timed-out native rendezvous can outlive this Worker
         with _mpi_lock:
             mpi = _check_mpi_launch()
-            _init_singleton_mpi(mpi)
+            _init_singleton_mpi(mpi, self.topology.controller_platform)
             _active_sessions.add(self.session_id)
             self._owns_mpi = True
         control = self._spawn()
@@ -332,6 +359,11 @@ class _WorkerMpiLaunch:
             self._reporter.finish(failures)
         if progress is not None and proc.wait(timeout=max(0.001, deadline - time.monotonic())) != 0:
             raise RuntimeError(f"MPI Worker supervisor exited with status {proc.returncode}")
+
+    @property
+    def supervisor_exited(self) -> bool:
+        """Whether the owned job has crossed the local Host keepalive barrier."""
+        return self._proc is not None and self._proc.poll() is not None
 
     def close(self, *, startup_abort: bool) -> None:
         global _restart_required  # noqa: PLW0603 -- prevent reusing a process with outstanding MPI operations

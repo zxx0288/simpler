@@ -24,10 +24,14 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, Callable, TypedDict, cast
 
 from ._parent_cancel import SessionCancellation
+from ._runtime_env import unpack_runtime_env
+from .buffer_export import _ExternalExportsActive
 from .mpi_direct_bootstrap import receive_startup
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import (
@@ -37,8 +41,13 @@ from .mpi_direct_protocol import (
     _gate_recv,
     _gate_send,
 )
-from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, load_runtime_manifest_data
-from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_BYTES
+from .mpi_direct_topology import (
+    MpiDirectExecutorSpec,
+    MpiDirectTopology,
+    load_runtime_manifest_data,
+    supports_direct_mpi,
+)
+from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_BYTES, mpi_staging_limit
 
 COMMAND_REQUEST_TAG = int(MpiDirectTag.COMMAND_REQUEST)
 COMMAND_REPLY_TAG = int(MpiDirectTag.COMMAND_REPLY)
@@ -46,6 +55,7 @@ HEALTH_TAG = int(MpiDirectTag.HEALTH)
 LIFECYCLE_TAG = int(MpiDirectTag.LIFECYCLE)
 _MPI_GATE_RETRY_INTERVAL_S = 0.01
 _RUNTIME_FAILURE = "MPI job is closing after a remote L2 command failure"
+_SYS_CLASS = Path("/sys/class")
 
 
 class _UnconfirmedExecutorDrain(RuntimeError):
@@ -60,9 +70,11 @@ class _CommandLoopOptions(TypedDict, total=False):
     cancellation: SessionCancellation | None
     forward_mapped_host: bool
     task_scope: Callable[[Any], contextlib.AbstractContextManager[Any]]
+    poll_staging: bool
+    defer_early_launch: Callable[[int], bool]
     cleanup_errors: list[BaseException]
     task_completed: Callable[[], None] | None
-    run_task: Callable[[Any, Any, Any, Any, int], None]
+    run_task: Callable[..., None]
 
 
 def _launcher_rank() -> int:
@@ -114,11 +126,57 @@ def _import_mpi():
     return MPI
 
 
-def _init_mpi(MPI, expected_rank: int, expected_world_size: int, *, concurrent: bool = False):
+def _a5_ucx_net_devices() -> str | None:
+    # UCX 1.18 accepts an explicit device list, but no exclusion pattern.
+    # Including every IPoURMA address can overflow mpi4py's MPICH port name.
+    try:
+        # Net devices link to directories. Class attributes such as bonding_masters are regular files.
+        interfaces = [entry for entry in (_SYS_CLASS / "net").iterdir() if S_ISDIR(entry.stat().st_mode)]
+        if not any(interface.name.startswith("ipourma") for interface in interfaces):
+            return None
+        devices = [
+            interface.name
+            for interface in interfaces
+            if not interface.name.startswith("ipourma") and (interface / "operstate").read_text().strip() != "down"
+        ]
+        # The RDMA class is optional, but each enumerated adapter must expose its ports.
+        try:
+            adapters = list((_SYS_CLASS / "infiniband").iterdir())
+        except FileNotFoundError:
+            adapters = []
+        for adapter in adapters:
+            devices.extend(f"{adapter.name}:{port.name}" for port in (adapter / "ports").iterdir())
+    except OSError:
+        return None
+    # UCX 1.18 tracks up to 64 comma-separated entries and treats "all" as a wildcard.
+    if not 0 < len(devices) <= 64 or any("," in name or name == "all" for name in devices):
+        return None
+    return ",".join(sorted(devices))
+
+
+@contextlib.contextmanager
+def _mpi_network_devices(platform: str):
+    devices = None
+    if platform in ("a5", "a5sim") and "UCX_NET_DEVICES" not in os.environ:
+        devices = _a5_ucx_net_devices()
+    if devices is None:
+        yield
+        return
+    # Each rank must discover its own host's devices. Do not export this
+    # temporary list to the supervisor or to other workers.
+    os.environ["UCX_NET_DEVICES"] = devices
+    try:
+        yield
+    finally:
+        os.environ.pop("UCX_NET_DEVICES", None)
+
+
+def _init_mpi(MPI, expected_rank: int, expected_world_size: int, *, platform: str, concurrent: bool = False):
     if MPI.Is_initialized():
         raise RuntimeError("MPI was initialized before simpler.mpi_direct_runtime called MPI.Init_thread")
     required = MPI.THREAD_MULTIPLE if concurrent else MPI.THREAD_SERIALIZED
-    provided = MPI.Init_thread(required=required)
+    with _mpi_network_devices(platform):
+        provided = MPI.Init_thread(required=required)
     if provided < MPI.THREAD_SERIALIZED:
         raise RuntimeError(f"MPI_THREAD_SERIALIZED is required, but MPI provided thread level {provided}")
     world = MPI.COMM_WORLD
@@ -368,12 +426,27 @@ class _L3SchedulerProgress:
             self._native.drain(timeout_s)
 
 
+def _supports_l2_staging(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec) -> bool:
+    return (
+        topology.controller_level == 3
+        and spec.level == 2
+        and spec.platform in ("a2a3", "a2a3sim")
+        and supports_direct_mpi(spec.platform, spec.runtime)
+    )
+
+
 def _make_hub(topology: MpiDirectTopology, rank: int, session_id: int):
     from _task_interface import _MpiDirectTransportHub  # noqa: PLC0415
 
     hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
-    for spec in topology.children_of(rank):
-        hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile)
+    children = topology.children_of(rank)
+    chips = sum(_supports_l2_staging(topology, spec) for spec in children)
+    limit = mpi_staging_limit(chips, topology.max_pending_frame_bytes) if chips else 0
+    for spec in children:
+        if limit and _supports_l2_staging(topology, spec):
+            hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile, limit)
+        else:
+            hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile)
     return hub
 
 
@@ -469,6 +542,9 @@ class MpiDirectControllerContext:
         for worker in reversed(self._workers):
             try:
                 worker.close()
+            except _ExternalExportsActive:
+                self._closed = False
+                raise
             except BaseException as exc:  # noqa: BLE001
                 close_errors.append(exc)
         if not self._progress.draining_failure and not self._hub.all_routes_shutdown:
@@ -532,6 +608,7 @@ class _ExecutorFrameSocket:
         self._shutdown_frame: bytes | None = None
         self._failure = failure
         self._task_sequence = 0
+        self._queued_staging: deque[bytes] = deque()
         self._parent_progress = parent_progress
         self._session_timeout_s = session_timeout_s
 
@@ -603,7 +680,12 @@ class _ExecutorFrameSocket:
         frame = decode_frame(raw)
         if frame.header.session_id != self._session_id or frame.header.worker_id != self._spec.worker_id:
             raise RuntimeError("executor outbound SLR3 frame identity mismatch")
-        if frame.header.frame_type in (FrameType.COMPLETION, FrameType.CONTROL_REPLY):
+        if frame.header.frame_type in (
+            FrameType.COMPLETION,
+            FrameType.CONTROL_REPLY,
+            FrameType.TASK_STAGE_ACK,
+            FrameType.TASK_PROGRESS,
+        ):
             tag = COMMAND_REPLY_TAG
         elif frame.header.frame_type == FrameType.HELLO:
             tag = LIFECYCLE_TAG
@@ -633,41 +715,158 @@ class _ExecutorFrameSocket:
             raise RuntimeError("invalid MPI peer cancellation")
         return decoded
 
-    def _peer_cancel_requested(self, sequence: int) -> bool:
-        from .remote_l3_protocol import FrameType  # noqa: PLC0415
+    def _poll_command(self) -> bytes | None:
+        with self._mpi_mu:
+            received = _receive_frame(self._MPI, self._world, self._spec.parent_rank, COMMAND_REQUEST_TAG)
+        if received is None:
+            return None
+        status, raw = received
+        self._decode_request(int(status.Get_tag()), raw)
+        return raw
+
+    def defer_early_launch(self, token: int) -> bool:
+        """Leave cancellation and ordered activation on the request FIFO."""
+        from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
 
         if self._failure is not None and self._failure.requested.is_set():
             return True
         if self._health_error is not None:
             raise RuntimeError("executor heartbeat failed") from self._health_error
-        with self._mpi_mu:
-            received = _receive_frame(self._MPI, self._world, self._spec.parent_rank, COMMAND_REQUEST_TAG)
-        if received is None:
-            return False
-        status, frame = received
-        decoded = self._decode_request(int(status.Get_tag()), frame)
-        if decoded.header.frame_type != FrameType.PEER_CANCEL or decoded.header.sequence > sequence:
-            raise RuntimeError("unexpected MPI command while an L2 task is running")
-        return decoded.header.sequence == sequence
+        queued = iter(tuple(self._queued_staging))
+        while True:
+            raw = next(queued, None)
+            if raw is None:
+                raw = self._poll_command()
+                if raw is None:
+                    return False
+                self._queued_staging.append(raw)
+            frame = decode_frame(raw)
+            if frame.header.frame_type == FrameType.TASK_CANCEL and frame.header.sequence == token:
+                if frame.payload or frame.header.flags:
+                    raise RuntimeError("invalid MPI staging cancellation")
+                return True
+            if frame.header.frame_type == FrameType.TASK_ACTIVATE:
+                if frame.header.flags or not frame.header.sequence or frame.payload != struct.pack("<Q", token):
+                    raise RuntimeError("invalid MPI activation during launch handoff")
+                # The ordered handler checks PEER_CANCEL using the new sequence before activation.
+                return True
+            if frame.header.frame_type == FrameType.CONTROL:
+                # A control can occupy the ordered lane before ACTIVATE.
+                return True
+            if frame.header.frame_type == FrameType.TASK:
+                raise RuntimeError("MPI task bypassed its staged predecessor")
 
-    def run_l2_task(self, worker, target, args, config, sequence: int) -> None:
-        cancellation_received = self._peer_cancel_requested(sequence)
-        run, request_cancel = worker._submit_cancellable_l2(  # noqa: SLF001 -- the L2 owns admission and flag binding
-            target, args, config, cancel_requested=cancellation_received
-        )
-        while not cancellation_received:
-            try:
-                run.wait(timeout=0.005)
-                return
-            except TimeoutError:
+    def _peer_cancel_requested(self, sequence: int, stage_command=None, *, before_submit: bool = False) -> bool:
+        from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
+
+        if self._failure is not None and self._failure.requested.is_set():
+            return True
+        if self._health_error is not None:
+            raise RuntimeError("executor heartbeat failed") from self._health_error
+        saved: deque[bytes] = deque()
+        try:
+            while True:
+                raw = self._queued_staging.popleft() if self._queued_staging else self._poll_command()
+                if raw is None:
+                    return False
+                decoded = decode_frame(raw)
+                if decoded.header.frame_type == FrameType.PEER_CANCEL and decoded.header.sequence <= sequence:
+                    if decoded.header.sequence == sequence:
+                        return True
+                    continue
+                if stage_command is None or decoded.header.frame_type not in (
+                    FrameType.TASK_STAGE,
+                    FrameType.TASK_CANCEL,
+                    FrameType.TASK_LAUNCH,
+                    FrameType.TASK_PREPARE,
+                ):
+                    raise RuntimeError("unexpected MPI command while an L2 task is running")
+                if before_submit:
+                    saved.append(raw)
+                    continue
+                stage_command(decoded)
+                return False
+        finally:
+            self._queued_staging.extendleft(reversed(saved))
+
+    def _fail_l2_progress(self, run, native, request_cancel, cause):
+        from .remote_l3_session import _confirmed_run_failure, _L2EndpointFailure  # noqa: PLC0415
+
+        # A cancellation request alone cannot prove last use. Never acknowledge
+        # the outstanding command on a broken progress path, even after drain.
+        try:
+            request_cancel()
+            run.wait(timeout=self._session_timeout_s)
+        except BaseException as drain_error:
+            if not _confirmed_run_failure(run, native, drain_error):
+                raise _L2EndpointFailure(f"{cause}: L2 drain unconfirmed") from drain_error
+        raise _L2EndpointFailure(str(cause)) from cause
+
+    @staticmethod
+    def _submit_front(worker, target, args, config, cancel_requested):
+        from .remote_l3_session import _L2EndpointFailure  # noqa: PLC0415
+
+        try:
+            return worker._submit_cancellable_l2(target, args, config, cancel_requested=cancel_requested)  # noqa: SLF001
+        except BaseException as exc:
+            if worker._source_context_failed is True:  # noqa: SLF001
+                raise _L2EndpointFailure("L2 submission rollback unconfirmed") from exc
+            raise
+
+    def run_l2_task(
+        self,
+        worker,
+        target,
+        args,
+        config,
+        sequence: int,
+        *,
+        stage_command=None,
+        staged_run=None,
+        activate=None,
+        report_progress=None,
+    ) -> None:
+        from .remote_l3_session import _confirmed_run_failure, _L2EndpointFailure  # noqa: PLC0415
+
+        try:
+            cancellation_received = self._peer_cancel_requested(sequence, stage_command, before_submit=True)
+        except Exception as exc:
+            raise _L2EndpointFailure(str(exc)) from exc
+        run, request_cancel = staged_run or self._submit_front(worker, target, args, config, cancellation_received)
+        native = worker._chip_run_for(run._run_id)  # noqa: SLF001
+        try:
+            if cancellation_received and staged_run is not None:
+                request_cancel()
+            if activate is not None:
+                activate()
+            while not cancellation_received:
                 try:
-                    cancellation_received = self._peer_cancel_requested(sequence)
-                except Exception:
-                    request_cancel()
-                    raise
+                    run.wait(timeout=0.0002 if stage_command is not None else 0.005)
+                    return
+                except TimeoutError:
+                    if run._terminal is True:  # noqa: SLF001
+                        raise
+                try:
+                    if report_progress is not None:
+                        report_progress(sequence, native)
+                    cancellation_received = self._peer_cancel_requested(sequence, stage_command)
+                except BaseException as exc:
+                    self._fail_l2_progress(run, native, request_cancel, exc)
                 if cancellation_received:
                     request_cancel()
-        run.wait()
+            run.wait()
+        except _L2EndpointFailure:
+            raise
+        except BaseException as exc:
+            if not _confirmed_run_failure(run, native, exc):
+                raise _L2EndpointFailure("L2 run retirement unconfirmed") from exc
+            # Job failure also signals the native cancellation flag. A retired
+            # run cannot make a failed command channel safe to acknowledge.
+            if self._failure is not None and self._failure.requested.is_set():
+                raise _L2EndpointFailure(_RUNTIME_FAILURE) from exc
+            if self._health_error is not None:
+                raise _L2EndpointFailure("executor heartbeat failed") from self._health_error
+            raise
 
     def _receive_message(self) -> bytes:
         from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
@@ -677,7 +876,9 @@ class _ExecutorFrameSocket:
                 raise RuntimeError(_RUNTIME_FAILURE)
             if self._health_error is not None:
                 raise RuntimeError("executor heartbeat failed") from self._health_error
-            if self._parent_progress is not None:
+            if self._queued_staging:
+                tag, frame = COMMAND_REQUEST_TAG, self._queued_staging.popleft()
+            elif self._parent_progress is not None:
                 parent_frame = self._parent_progress.receive_from_parent(self._heartbeat_interval_s)
                 if parent_frame is None:
                     continue
@@ -698,7 +899,7 @@ class _ExecutorFrameSocket:
                     raise RuntimeError("MPI peer cancellation did not name an admitted task")
                 # The device may have completed before the cancellation arrived.
                 continue
-            if decoded.header.frame_type == FrameType.TASK:
+            if decoded.header.frame_type in (FrameType.TASK, FrameType.TASK_ACTIVATE):
                 self._task_sequence = decoded.header.sequence
                 if self.cancellation is not None:
                     with self._health_activity:
@@ -807,6 +1008,8 @@ def _execute_subworker_task(function, args) -> bytes:
         raise ValueError("MPI SubWorker requires Host arguments")
     if len(args.tensors) != len(args.remote_desc):
         raise ValueError("MPI SubWorker descriptor count does not match tensor count")
+    if len(args.inline_payload) > MAX_INLINE_PAYLOAD_BYTES:
+        raise ValueError("MPI SubWorker Host tensor staging exceeds the inline byte limit")
     arena = ctypes.create_string_buffer(args.inline_payload, len(args.inline_payload))
     base = ctypes.addressof(arena)
     arena_view = memoryview(arena)
@@ -959,11 +1162,17 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     from .remote_l3_session import _run_command_loop  # noqa: PLC0415
 
     cancellation = SessionCancellation() if spec.level == 3 else None
-    options: dict[str, Any] = {"failure": failure} if failure is not None else {}
-    if parent_progress is not None:
-        options.update(parent_progress=parent_progress, session_timeout_s=topology.session_timeout_s)
     channel = _ExecutorFrameSocket(
-        MPI, world, spec, session_id, topology.heartbeat_interval_s, reporter, cancellation, **options
+        MPI,
+        world,
+        spec,
+        session_id,
+        topology.heartbeat_interval_s,
+        reporter,
+        cancellation,
+        failure=failure,
+        parent_progress=parent_progress,
+        session_timeout_s=topology.session_timeout_s,
     )
     siblings = tuple(child for child in topology.children_of(spec.parent_rank) if child.level != 0)
     manifest = {
@@ -978,13 +1187,20 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         "node_count": len(siblings),
         "global_device_ranks": tuple(rank for _, _, rank in topology.device_members(spec)),
         "nested_mpi_chip": spec.level == 2 and spec.parent_rank != topology.controller_rank,
+        "local_mpi_chip": spec.level == 2
+        and topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank),
         "mpi_nested_python_subworkers": spec.level == 3
         and any(child.level == 0 for child in topology.children_of(spec.rank)),
+        "mpi_worker_path": topology.worker_path(spec.rank),
+        "mpi_local_stage": topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank),
+        "mpi_local_host_map": topology.supports_host_map(spec),
     }
     dispatch_registry, inner_handles, hook_state = startup_state or ({}, {}, None)
     cleanup_errors: list[BaseException] = []
     fatal_error: BaseException | None = None
     try:
+        if spec.level == 3:
+            worker._retired_forwarded_exports = {}
         kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors, "cancellation": cancellation}
         if parent_progress is not None:
             kwargs["forward_mapped_host"] = True
@@ -995,7 +1211,11 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 kwargs["task_scope"] = cast("Callable[[Any], contextlib.AbstractContextManager[Any]]", task_scope)
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
-        if spec.level == 2 and spec.platform in ("a2a3", "a2a3sim") and spec.runtime == "tensormap_and_ringbuffer":
+        if spec.level == 2 and supports_direct_mpi(spec.platform, spec.runtime):
+            if _supports_l2_staging(topology, spec):
+                manifest["staging_grant"] = worker._mpi_staging_grant  # noqa: SLF001
+                kwargs["poll_staging"] = True
+                kwargs["defer_early_launch"] = channel.defer_early_launch
             kwargs["run_task"] = channel.run_l2_task
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001
@@ -1064,6 +1284,10 @@ def _close_executor_resources(worker, hook_state):
         raise error
 
 
+def _init_executor(worker, spec: MpiDirectExecutorSpec, deadline) -> None:
+    worker.init(runtime_env=unpack_runtime_env(spec.runtime_env), _startup_deadline=deadline)
+
+
 def _prepare_executor(worker, spec, record, deadline, state=None):
     from .remote_l3_protocol import CallableKind  # noqa: PLC0415
     from .remote_l3_session import (  # noqa: PLC0415
@@ -1096,7 +1320,7 @@ def _prepare_executor(worker, spec, record, deadline, state=None):
     )
     state[0] = hook
     _validate_node_hook_completion(hook)
-    worker.init(_startup_deadline=deadline)
+    _init_executor(worker, spec, deadline)
     return dispatch, inner, hook
 
 
@@ -1127,6 +1351,10 @@ def _create_rank_worker(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec
             startup_timeout_s=topology.startup_timeout_s,
             fork_child_close_fds=_open_fds(),
         )
+    staging_grant = 0
+    if _supports_l2_staging(topology, spec):
+        local_ranks = sum(child.level == 2 and child.host == spec.host for child in topology.executors)
+        staging_grant = mpi_staging_limit(local_ranks, topology.max_pending_frame_bytes, executor=True)
     device_config: dict[str, Any] = (
         {"device_id": spec.device_ids[0]}
         if spec.level == 2
@@ -1137,7 +1365,7 @@ def _create_rank_worker(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec
             "fork_child_close_fds": _open_fds(),
         }
     )
-    return Worker(
+    worker = Worker(
         level=spec.level,
         collect_across_runs=spec.collect_across_runs,
         enable_sdma=spec.enable_sdma,
@@ -1147,6 +1375,8 @@ def _create_rank_worker(topology: MpiDirectTopology, spec: MpiDirectExecutorSpec
         startup_timeout_s=topology.startup_timeout_s,
         **device_config,
     )
+    worker._mpi_staging_grant = staging_grant  # noqa: SLF001
+    return worker
 
 
 def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the prefork resource owner
@@ -1193,7 +1423,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 str(report_settings["job_id"]),
                 session_id,
                 rank,
-                None if spec is None else spec.worker_id,
+                None if spec is None else spec.public_worker_id,
                 f"L{topology.controller_level}" if spec is None else spec.role,
             ),
         )
@@ -1232,7 +1462,9 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
     def join_executor(mpi_port: str) -> None:
         nonlocal MPI, world, intercomm
         MPI = _import_mpi()
-        executor_world = _init_mpi(MPI, rank - rank_offset, topology.world_size - rank_offset)
+        executor_world = _init_mpi(
+            MPI, rank - rank_offset, topology.world_size - rank_offset, platform=topology.controller_platform
+        )
         intercomm = executor_world.Connect(mpi_port, root=0)
         world = intercomm.Merge(high=True)
         world.Set_errhandler(MPI.ERRORS_RETURN)
@@ -1268,7 +1500,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 gate(cleanup=cleanup_prefork)
             if world is None:
                 MPI = _import_mpi()
-                world = _init_mpi(MPI, rank, topology.world_size)
+                world = _init_mpi(MPI, rank, topology.world_size, platform=topology.controller_platform)
                 if failure is not None:
                     failure.start()
             progress = _L3SchedulerProgress(
@@ -1318,7 +1550,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             if data.get("bootstrap"):
                 startup_state = _prepare_executor(worker, spec, startup_record, deadline, hook_state)
             elif not external_controller:
-                worker.init(_startup_deadline=deadline)
+                _init_executor(worker, spec, deadline)
     except BaseException as exc:
         startup_error = exc
 
@@ -1346,20 +1578,17 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             report_startup_cleanup(cleanup_startup)
             raise startup_error
         if world is None:
-            world = _init_mpi(MPI, rank, topology.world_size)
+            world = _init_mpi(MPI, rank, topology.world_size, platform=topology.controller_platform)
             if failure is not None:
                 failure.start()
         if external_controller and failure is not None:
             failure.start()
         if external_controller and not cpu_subworker:
-            from .chip_process import _unpack_config  # noqa: PLC0415
-
-            assert worker is not None
+            assert worker is not None and spec is not None
             try:
                 if failure is not None and failure.requested.is_set():
                     raise RuntimeError(_RUNTIME_FAILURE)
-                prewarm = _unpack_config(data.get("prewarm_config")) if spec is not None and spec.level == 2 else None
-                worker.init(prewarm_config=prewarm, _startup_deadline=deadline)
+                _init_executor(worker, spec, deadline)
             except BaseException as exc:
                 if failure is not None:
                     failure.request(exc)

@@ -55,9 +55,9 @@ def test_finite_workspace_refusal_preserves_graphs(tmp_path, request, runtime):
         "launch-observer-reached",
         "refusal-before-kernel-submission",
         "refusal-budget-balanced",
-        "abort-only-refused-plan",
+        "refused-prepare-released",
         "refusal-keeps-live-callable",
-        "readmit-small-capture",
+        "readmit-capture",
         "workspace-reclaimed",
     ):
         assert f"stage={stage} rc=0" in stdout
@@ -104,7 +104,7 @@ def test_cumulative_workspace_release_readmits_same_request(tmp_path, request, r
     for stage in (
         "at-least-three-live-models",
         "refusal-before-kernel-submission",
-        "abort-only-refused-plan",
+        "refused-prepare-released",
         "refusal-budget-balanced",
         "bounded-cumulative-refusal",
         "same-pressure-readmitted",

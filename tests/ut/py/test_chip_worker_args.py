@@ -10,6 +10,7 @@
 
 import ctypes
 import threading
+from unittest.mock import MagicMock
 
 import pytest
 from simpler.buffer import (
@@ -21,8 +22,10 @@ from simpler.buffer import (
     mint_owner_instance_id,
     wrap_device_malloc,
 )
+from simpler.orchestrator import Orchestrator
 from simpler.task_interface import (
     ArgDirection,
+    CallConfig,
     ChipCallable,
     ChipStorageTaskArgs,
     ChipWorker,
@@ -33,7 +36,7 @@ from simpler.task_interface import (
     Tensor,
     TensorArgType,
 )
-from simpler.worker import Worker
+from simpler.worker import Worker, _Lifecycle
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 
@@ -57,6 +60,94 @@ def test_worker_rejects_non_boolean_disable_pgo(disable_pgo):
 def test_worker_rejects_disabling_pgo_outside_a5_hbg(level, platform, runtime):
     with pytest.raises(ValueError, match="requires an A5 host_build_graph Worker at level 2 or 3"):
         Worker(level=level, platform=platform, runtime=runtime, disable_pgo=True)
+
+
+def test_register_validates_callable_pgo_option():
+    target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
+    worker = Worker(level=2, platform="a2a3sim", runtime="host_build_graph")
+    try:
+        with pytest.raises(TypeError, match="disable_pgo must be a bool"):
+            worker.register(target, disable_pgo=1)  # pyright: ignore[reportArgumentType] -- exercise runtime validation
+        with pytest.raises(ValueError, match="requires a ChipCallable on an A5 host_build_graph"):
+            worker.register(target, disable_pgo=True)
+        assert worker.register(target).hashid
+    finally:
+        worker.close()
+
+
+def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
+    target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
+
+    l2 = Worker(level=2, platform="a5sim", runtime="host_build_graph")
+    try:
+        l2._chip_worker = MagicMock()
+        l2._lifecycle = _Lifecycle.READY
+        default_handle = l2.register(target)
+        no_pgo_handle = l2.register(target, disable_pgo=True)
+
+        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
+            l2.run(default_handle)
+        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
+            l2.submit(default_handle)
+        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
+            l2.prepare_submission(default_handle, caller_stream=1)
+
+        # Callable-level disable_pgo=True or non-default calendar_pgo_mode bypasses outer requirement.
+        state_no_pgo = l2._resolve_handle(no_pgo_handle, expected_namespace="LOCAL_CHIP")
+        l2._validate_outer_calendar_hash_for_chip_submit(state_no_pgo, CallConfig())
+
+        state_default = l2._resolve_handle(default_handle, expected_namespace="LOCAL_CHIP")
+        for mode in ("graph_only", "disabled"):
+            cfg = CallConfig()
+            cfg.calendar_pgo_mode = mode
+            l2._validate_outer_calendar_hash_for_chip_submit(state_default, cfg)
+        for bucket in (0, 7, (1 << 64) - 1):
+            cfg = CallConfig()
+            cfg.outer_calendar_hash = bucket
+            l2._validate_outer_calendar_hash_for_chip_submit(state_default, cfg)
+    finally:
+        l2._lifecycle = _Lifecycle.NEW
+        l2._chip_worker = None
+        l2.close()
+
+    # Worker-level disable_pgo=True and non-A5/non-HBG targets do not require outer_calendar_hash.
+    for platform, runtime, disable_pgo in (
+        ("a5sim", "host_build_graph", True),
+        ("a5sim", "tensormap_and_ringbuffer", False),
+        ("a2a3sim", "host_build_graph", False),
+        ("wsesim", "host_build_graph", False),
+    ):
+        other = Worker(level=2, platform=platform, runtime=runtime, disable_pgo=disable_pgo)
+        try:
+            handle = other.register(target)
+            state = other._resolve_handle(handle, expected_namespace="LOCAL_CHIP")
+            other._validate_outer_calendar_hash_for_chip_submit(state, CallConfig())
+        finally:
+            other.close()
+
+    # L3 Orchestrator.submit_next_level and submit_next_level_group enforce the same rule on LOCAL_CHIP.
+    l3 = Worker(level=3, platform="a5sim", runtime="host_build_graph", device_ids=[0, 1], num_sub_workers=0)
+    try:
+        l3_handle = l3.register(target)
+        l3_no_pgo = l3.register(target, disable_pgo=True)
+        fake_cpp_orch = MagicMock()
+        orch = Orchestrator(fake_cpp_orch, worker=l3)
+        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
+            orch.submit_next_level(l3_handle, TaskArgs(), worker=0)
+        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
+            orch.submit_next_level_group(l3_handle, [TaskArgs(), TaskArgs()], workers=[0, 1])
+        assert fake_cpp_orch.submit_next_level.call_count == 0
+        assert fake_cpp_orch.submit_next_level_group.call_count == 0
+
+        orch.submit_next_level(l3_no_pgo, TaskArgs(), worker=0)
+        explicit_zero = CallConfig()
+        explicit_zero.outer_calendar_hash = 0
+        orch.submit_next_level(l3_handle, TaskArgs(), explicit_zero, worker=0)
+        orch.submit_next_level_group(l3_handle, [TaskArgs(), TaskArgs()], explicit_zero, workers=[0, 1])
+        assert fake_cpp_orch.submit_next_level.call_count == 2
+        assert fake_cpp_orch.submit_next_level_group.call_count == 1
+    finally:
+        l3.close()
 
 
 @pytest.mark.parametrize(
@@ -180,6 +271,15 @@ def args_for(buffer, *, scalar=True):
     if scalar:
         args.add_scalar(0x8000000000000001)
     return args
+
+
+def test_h2d_preserves_singleton_stride(chip, backing):
+    worker, handle = chip
+    args = TaskArgs()
+    args.add_tensor(Tensor(backing, shapes=(4, 1), strides=(1, 9), dtype=DataType.FLOAT32), TensorArgType.INOUT)
+    worker.run(handle, args)
+    submitted = worker._impl.runs[0].tensor(0)
+    assert tuple(submitted.strides) == (1, 9)
 
 
 def test_host_view_uses_common_materializer_and_closes_import(chip, backing, monkeypatch):

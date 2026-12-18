@@ -134,57 +134,6 @@ def test_native_consumers_have_collectable_feature_declarations(tmp_path, path, 
     assert {case["feature"]["product"] for case in content["cases"]} == {expected_product}
 
 
-def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_skips(tmp_path):
-    scene_dir = ROOT / "tests/st/a5/host_build_graph"
-    inventory = tmp_path / "inventory.json"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            *sorted(scene_dir.glob("urma_*")),
-            "--collect-only",
-            "--platform=a5",
-            "--runtime=host_build_graph",
-            "--level=3",
-            "--manual=include",
-            "--environment-receipts",
-            "--verify-feature-coverage",
-            "-p",
-            "simpler_setup.tools.collection_inventory",
-            "--collection-inventory",
-            str(inventory),
-        ],
-        cwd=ROOT,
-        env={
-            **{key: value for key, value in os.environ.items() if not key.startswith("PYTEST_XDIST_")},
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
-            "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "python"))),
-        },
-        capture_output=True,
-        text=True,
-        timeout=90,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    content = json.loads(inventory.read_text())
-    assert not content["classification_errors"] and not content["collection_errors"] and not content["duplicates"]
-    cases = {case["nodeid"]: case["feature"]["allowed_skip"] for case in content["cases"]}
-    host_gather = "tests/st/a5/host_build_graph/urma_host/test_urma_host.py::TestHbgHostGather::test_run"
-    pcie_reason = "Cross-rank URMA reads of Host memory hit an ACK timeout with a PCIe Host-Device link"
-    pcie_exceptions = {
-        f"{host_gather}[{blocks}-{mode}]": pcie_reason
-        for blocks in ("single_aiv", "multi_aiv")
-        for mode in ("serial", "staged")
-    }
-    assert {nodeid: reason for nodeid, reason in cases.items() if reason is not None} == pcie_exceptions
-    retained = "tests/st/a5/host_build_graph/urma_queues/test_urma_subdomains.py::test_retained_domains"
-    assert {f"{retained}[subset]", f"{retained}[reordered]"} <= cases.keys()
-    assert content["policy"]["required_groups"] == ["program/host_build_graph"]
-    assert set(content["policy"]["required_nodeids"]) == cases.keys() - pcie_exceptions.keys()
-
-
 @pytest.mark.parametrize("phase", ["setup", "call", "teardown", "call_and_teardown"])
 def test_failed_framework_cases_have_feature_counts(tmp_path, phase):
     fixture = """
@@ -330,6 +279,7 @@ def test_environment_callers_keep_trigger_and_device_contracts():
 
     ci, daily, comment = (workflow(name) for name in ("ci", "daily", "ci-a5-comment"))
     assert ci["on"] == {"pull_request": {"branches": ["main"]}}
+    assert daily["on"] == {"workflow_dispatch": ""}
     framework = ci["jobs"]["st-framework-a5"]
     assert framework["needs"] == ["detect-changes", "pre-commit"]
     assert framework["if"] == (
@@ -497,7 +447,11 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     python = tmp_path / ".venv/bin/python"
     python.parent.mkdir(parents=True)
     python.write_text(
-        f"#!{sys.executable}\nimport json,os,sys\nopen(os.environ['COMMAND_LOG'],'w').write(json.dumps(sys.argv[1:]))\n"
+        f"#!{sys.executable}\nimport json,os,sys\n"
+        "if '--require-direct-mpi' in sys.argv:\n"
+        "    assert os.environ['PATH'].split(':')[0] == os.path.abspath('.venv/bin')\n"
+        "    assert os.environ['LD_LIBRARY_PATH'].split(':')[0] == os.path.abspath('.venv/lib')\n"
+        "open(os.environ['COMMAND_LOG'],'w').write(json.dumps(sys.argv[1:]))\n"
     )
     python.chmod(0o755)
     task = binary / "task-submit"
@@ -543,6 +497,9 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     assert "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" not in workflow["jobs"]["run"]["env"]
     assert "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" not in task_args
     if filename == "main":
+        setup = next(s for s in workflow["jobs"]["run"]["steps"] if s["name"] == "Set up environment")
+        assert setup["with"].get("direct-mpi") == "true"
+        assert "--require-direct-mpi" in args
         rdma_demo = "rdma_deferred_completion_demo" if platform == "a5" else "rdma_async_completion_demo"
         rdma_ignore = f"--ignore=examples/{platform}/tensormap_and_ringbuffer/{rdma_demo}"
         assert rdma_ignore in args

@@ -11,6 +11,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -28,6 +30,17 @@ SPEC.loader.exec_module(bench)
 
 
 class DSparkBenchmarkTests(unittest.TestCase):
+    def test_calendar_coverage_uses_block_index(self):
+        deps = {"tasks": [{"task_id": 7, "kernel_ids": [1], "block_num": 2}]}
+        records = {
+            "metadata": {"clock_freq_hz": 1_000_000},
+            "aicore_tasks": [[0, 7, 1, 10, 20, 0, 0, 2], [1, 7, 1, 12, 24, 0, 1, 2]],
+        }
+        self.assertEqual(bench.worker_span_us(records, deps), 14)
+        records["aicore_tasks"][1][6] = 0
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            bench.worker_span_us(records, deps)
+
     def test_eight_card_reproduction_arguments(self):
         case = bench.make_case(8)
         flags = case["arguments"]
@@ -300,28 +313,70 @@ class DSparkBenchmarkTests(unittest.TestCase):
 """
         exact = adapter.wrap_orchestration(source, "exact")
         self.assertIn(
-            "rt_submit_graph(&submit_markov_row_select, markov_select, MarkovSelectConfig{workers_inline56});", exact
+            "rt_submit_graph(&submit_markov_row_select, markov_select, MarkovSelectConfig{workers_inline56}, "
+            "simpler::hbg::GraphSubmitOptions{",
+            exact,
         )
+        self.assertIn("static_cast<uint64_t>(rows_inline51)", exact)
         self.assertIn("rt_submit_aiv_task(321, params);", exact)
         self.assertIn("params.launch_spec.set_block_num(config.workers);", exact)
         self.assertIn("markov_select.add_scalar(storage_rows_inline53, rows_inline51, hidden_rows_inline55);", exact)
         self.assertIn("hidden = selected_hidden_inline54;", exact)
         bucket = adapter.wrap_orchestration(source, "bucket")
-        self.assertIn(".calendar_hash = (static_cast<uint64_t>(storage_rows_inline53) << 32)", bucket)
+        self.assertIn("simpler::hbg::GraphSubmitOptions{((static_cast<uint64_t>(storage_rows_inline53) << 32)", bucket)
         self.assertIn("static_cast<uint64_t>(workers_inline56)", bucket)
+        self.assertNotIn("rows_inline51) * 1099511628211ULL", bucket)
         with self.assertRaisesRegex(ValueError, "launch or dependency contract"):
             adapter.wrap_orchestration(
                 source.replace("hidden = selected_hidden_inline54;", "use(task_21_outs);"), "exact"
             )
         events = StringIO(
-            "A5 calendar: MISS rows=64 pid=7 kind=graph_args key=unrelated\n"
-            "A5 calendar: MISS rows=32 pid=7 kind=graph_args key=markov\n"
+            "A5 calendar: MISS rows=64 pid=7 kind=graph_bucket key=unrelated\n"
+            "A5 calendar: MISS rows=32 pid=7 kind=graph_bucket key=markov\n"
             "[STRACE] name=chip.run.runner_run.aicpu_launch pid=7 inv=1 ts=123\n"
-            "A5 calendar: STORE rows=32 pid=7 kind=graph_args key=markov training_us=5\n"
+            "A5 calendar: STORE rows=32 pid=7 kind=graph_bucket key=markov training_us=5\n"
         )
-        trace = adapter.read_arm_trace(events, "graph_args")
+        trace = adapter.read_arm_trace(events, "graph_bucket")
         self.assertEqual(trace.lookup_keys[7], ["markov"])
         self.assertEqual(trace.lookups_per_launch[1], {7: 1})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the gate wraps an ELF shared library")
+    def test_calendar_gate_only_synchronizes_device_start(self):
+        source = Path(__file__).parent / "support/dspark_gate"
+        common = ROOT / "src/common"
+        flags = [
+            "c++",
+            "-std=c++17",
+            f"-I{common}",
+            f"-I{common}/platform/include",
+            f"-I{source}",
+            f"-I{SCRIPT.parent}",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "host_build_graph"
+            root.mkdir()
+            probe = root / "probe"
+            subprocess.run(
+                [
+                    *flags,
+                    "-ffunction-sections",
+                    "-Wl,--gc-sections",
+                    source / "probe.cpp",
+                    "-ldl",
+                    "-pthread",
+                    "-o",
+                    probe,
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [*flags, "-shared", "-fPIC", source / "runtime.cpp", "-o", root / "libhost_runtime_impl.so"],
+                check=True,
+            )
+            for env in ({}, {"DSPARK_PHASE_SELECTION": "group"}):
+                with self.subTest(env=env):
+                    run = subprocess.run([probe], env=env, text=True, capture_output=True, check=True, timeout=15)
+                    self.assertEqual(run.stdout.splitlines(), ["start epoch=1", "start epoch=2"])
 
     def test_calendar_comparison_verifies_matching_start_gate_epochs(self):
         adapter_spec = importlib.util.spec_from_file_location(
@@ -347,13 +402,13 @@ class DSparkBenchmarkTests(unittest.TestCase):
                         "passed": True,
                         "inout_resets": len(order),
                         "active_requests_order": order,
-                        "runtime_identity": "same",
+                        "runtime_identity": {"gate_sha256": "same" if gate == "CALENDAR" else None},
                         "started_at_ns": 1,
                         "command": [],
                     }
                 )
             )
-            kind = "graph_args" if mode == "exact" else "graph_bucket"
+            kind = "graph_bucket"
             lines = []
             for inv, count in enumerate(order, 1):
                 key = str(count) if mode == "exact" else "shared"
@@ -403,6 +458,20 @@ class DSparkBenchmarkTests(unittest.TestCase):
                         self.assertTrue(result["within_performance_limits"])
                         self.assertEqual(result["verified_start_gate_epochs_per_rank"], {kind: len(order)})
                 make_arm(args.exact, "exact", "CALENDAR")
+                make_arm(args.bucket, "bucket", "CALENDAR")
+                trace = args.bucket / "benchmark.strace.log"
+                good = trace.read_text()
+                trace.write_text(good.replace("gate_end_cycles=100", "gate_end_cycles=1", 1))
+                with self.assertRaisesRegex(ValueError, "invalid gate rendezvous"):
+                    adapter.compare(args)
+                trace.write_text(good + "[STRACE] name=chip.run.bind.calendar.exchange dur=4\n")
+                with self.assertRaisesRegex(ValueError, "unexpected cross-rank"):
+                    adapter.compare(args)
+                trace.write_text(good.replace("[CALENDAR_START_GATE]", "[OMITTED]"))
+                args.require_start_gate = False
+                with self.assertRaisesRegex(ValueError, "missing matching calendar start"):
+                    adapter.compare(args)
+                args.require_start_gate = True
                 make_arm(args.bucket, "bucket", "DEVICE")
                 with self.assertRaisesRegex(ValueError, "differ in verified_start_gate_epochs_per_rank"):
                     adapter.compare(args)
@@ -415,6 +484,142 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 result = json.loads(args.output.read_text())
                 self.assertFalse(result["start_gate_verified"])
                 self.assertFalse(result["within_performance_limits"])
+
+    def test_restore_inouts_keeps_prefix_cache_pools_resident_and_restores_recurrent_state(self):
+        class FakeTensor:
+            def __init__(self, payload, *, shared=True):
+                self.payload = list(payload)
+                self.dtype = "uint8"
+                self.device = SimpleNamespace(type="cpu")
+                self._shared = shared
+
+            def view(self, _dtype):
+                return self
+
+            def copy_(self, other):
+                self.payload[:] = other.payload
+                return self
+
+            def is_contiguous(self):
+                return True
+
+            def is_shared(self):
+                return self._shared
+
+        class FakeProgram:
+            @staticmethod
+            def prepare(*args, **kwargs):
+                return kwargs
+
+        recurrent_names = ("state_cache_pool", "state_meta", "state_tokens")
+        param_names = ("weights", *sorted(bench.RESIDENT_INOUT_CACHE_POOLS), *recurrent_names)
+        entry_source = (
+            "def l3_decode_fwd_dspark("
+            + ", ".join(f"{n}: pl.{'In' if n == 'weights' else 'InOut'}[T]" for n in param_names)
+            + "):\n    pass\n"
+        )
+        specs = [
+            SimpleNamespace(name=n, resident=None if n in bench.RESIDENT_INOUT_CACHE_POOLS else "stacked")
+            for n in param_names
+        ]
+        frozen_files = {f"{n}.pt": FakeTensor([10 * (i + 1), 11 * (i + 1)]) for i, n in enumerate(recurrent_names)}
+        loaded_paths = []
+
+        def fake_load(path, **kwargs):
+            loaded_paths.append(Path(path).name)
+            return frozen_files[Path(path).name]
+
+        readback_seen = []
+        runner = SimpleNamespace(
+            _ordered_args=lambda ordered_specs, tensors, scalars, **kwargs: tuple(ordered_specs),
+            _readback_resident_outputs=lambda rt, resident_specs, handles, tensors: readback_seen.extend(
+                s.name for s in resident_specs
+            ),
+            _share_in_place=lambda upload: None,
+        )
+        modules = {
+            "golden": SimpleNamespace(runner=runner),
+            "torch": SimpleNamespace(load=fake_load, uint8="uint8"),
+            "pypto": SimpleNamespace(),
+            "pypto.ir": SimpleNamespace(),
+            "pypto.ir.distributed_compiled_program": SimpleNamespace(DistributedCompiledProgram=FakeProgram),
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entry = root / "decode_fwd_dspark.py"
+            entry.write_text(entry_source, encoding="utf-8")
+            with patch.dict("sys.modules", modules):
+                with self.assertRaisesRegex(ValueError, "Invalid resident DSpark InOut exclusion set"):
+                    bench.load_frozen_inouts(entry, specs, root, exclude={"state_meta"})
+                for pair in bench.RESIDENT_INOUT_CACHE_PAIRS:
+                    for member in pair:
+                        with self.assertRaisesRegex(ValueError, "must not be split"):
+                            bench.load_frozen_inouts(entry, specs, root, exclude={member})
+                with bench.restore_inouts_between_dispatches(entry, specs, root) as resets:
+                    by_name = {spec.name: spec for spec in specs}
+                    for pool in bench.RESIDENT_INOUT_CACHE_POOLS:
+                        self.assertEqual(by_name[pool].resident, "stacked")
+                    for recurrent in recurrent_names:
+                        self.assertIsNone(by_name[recurrent].resident)
+                    self.assertEqual(sorted(loaded_paths), sorted(frozen_files))
+
+                    live = {n: FakeTensor([0, 0] if n in recurrent_names else [90]) for n in param_names}
+                    runner._share_in_place(live)
+                    prepare_kwargs = FakeProgram.prepare(FakeProgram())
+                    self.assertEqual(
+                        prepare_kwargs["inherited_host_tensors"],
+                        tuple(live[name] for name in sorted({"weights", *bench.RESIDENT_INOUT_CACHE_POOLS})),
+                    )
+                    runner._ordered_args(specs, live, {})
+                    self.assertEqual(resets.count, 1)
+                    for i, n in enumerate(recurrent_names):
+                        self.assertEqual(live[n].payload, [10 * (i + 1), 11 * (i + 1)])
+                    self.assertEqual(live["compressed_cache_pool"].payload, [90])
+
+                    runner._readback_resident_outputs(None, specs, [], live)
+                    self.assertNotIn("compressed_cache_pool", readback_seen)
+                    self.assertIn("weights", readback_seen)
+
+    def test_gate_runtime_scope_handles_calendar_host_contract_version(self):
+        import simpler_setup.runtime_builder as rb_module  # noqa: PLC0415
+        from simpler_setup.runtime_builder import RuntimeBinaries  # noqa: PLC0415
+
+        adapter_spec = importlib.util.spec_from_file_location(
+            "dspark_calendar_hash", SCRIPT.with_name("dspark_calendar_hash.py")
+        )
+        assert adapter_spec is not None and adapter_spec.loader is not None
+        adapter = importlib.util.module_from_spec(adapter_spec)
+        with patch.dict("sys.modules", {"dspark_benchmark": bench}):
+            adapter_spec.loader.exec_module(adapter)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = {
+                "host_path": root / "libhost_runtime.so",
+                "aicpu_path": root / "libaicpu_kernel.so",
+                "aicore_path": root / "aicore_kernel.o",
+                "dispatcher_path": root / "libsimpler_aicpu_dispatcher.so",
+            }
+            for name, path in paths.items():
+                path.write_bytes(f"stub-{name}".encode())
+
+            binaries = RuntimeBinaries(**paths, a5_calendar_host_contract_version=1)
+            fake_builder = Mock()
+            fake_builder.get_binaries.return_value = binaries
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ASCEND_HOME_PATH", None)
+                with (
+                    patch.object(rb_module, "RuntimeBuilder", return_value=fake_builder) as mock_builder_cls,
+                    adapter.gate_runtime_scope(None) as identity,
+                ):
+                    mock_builder_cls.assert_called_once_with("a5")
+                    fake_builder.get_binaries.assert_called_once_with("host_build_graph")
+                    self.assertEqual(set(identity["runtime_sha256"]), set(paths))
+                    for name, path in paths.items():
+                        self.assertEqual(identity["runtime_sha256"][name], adapter.file_hash(path.resolve(strict=True)))
+                    self.assertEqual(identity["a5_calendar_host_contract_version"], 1)
+                    self.assertIsNone(identity["gate_sha256"])
 
 
 if __name__ == "__main__":

@@ -109,6 +109,7 @@ struct DomainAllocation {
     bool initialized = false;
     bool release_failed = false;
     VmmWindow local_window;
+    std::optional<aclrtMemFabricHandle> exported_fabric_handle;
     std::vector<VmmWindow> peer_windows;
     std::vector<HostWindow> host_windows;
     size_t host_window_size = 0;
@@ -1434,10 +1435,24 @@ static FabricAttempt domain_alloc_via_fabric(
     }
 
     aret = comm_domain_onboard::upload_context(ctx, out->device_ctx, h->rank, "alloc_domain");
-    return aret == ACL_SUCCESS ? FabricAttempt::kSuccess : FabricAttempt::kError;
+    if (aret != ACL_SUCCESS) return FabricAttempt::kError;
+    out->exported_fabric_handle = fabric_handle;
+    return FabricAttempt::kSuccess;
 }
 
 }  // namespace
+
+extern "C" int
+comm_query_domain_fabric_handle(CommHandle h, uint64_t allocation_id, uint8_t *handle, size_t handle_bytes) {
+    static_assert(sizeof(aclrtMemFabricHandle) == COMM_FABRIC_HANDLE_BYTES);
+    if (h == nullptr || handle == nullptr || handle_bytes != COMM_FABRIC_HANDLE_BYTES) return -1;
+    const auto it = h->domain_allocations.find(allocation_id);
+    if (it == h->domain_allocations.end() || !it->second->initialized) return -1;
+    const auto &exported = it->second->exported_fabric_handle;
+    if (!exported) return 0;
+    std::memcpy(handle, &*exported, handle_bytes);
+    return 1;
+}
 
 extern "C" int comm_alloc_windows(CommHandle h, size_t win_size, uint64_t *device_ctx_out) try {
     if (!h || !device_ctx_out) return -1;
@@ -1694,7 +1709,7 @@ static int domain_alloc_via_rdma(
     }
     if (!reserved) return -1;
 
-    rdev address{};
+    pto::comm::rdma::in_die::rdev address{};
     address.phyId = static_cast<uint32_t>(physical);
     if (options.rdma_local_ip[0] != '\0') {
         if (!pto::comm::rdma::in_die::ParseAddress(options.rdma_local_ip, address)) return -1;
@@ -1732,7 +1747,7 @@ static int domain_alloc_via_rdma(
     transport.basePort = static_cast<uint16_t>(owner->rdma_port);
     transport.qpNum = options.rdma_qp_num;
     for (const auto &peer : peers) {
-        rdev parsed{};
+        pto::comm::rdma::in_die::rdev parsed{};
         if (peer.window == 0 || peer.window > UINT64_MAX - window_size || peer.bytes != window_size ||
             peer.qp_num != options.rdma_qp_num || peer.port != owner->rdma_port ||
             strnlen(peer.ip, sizeof(peer.ip)) == sizeof(peer.ip) ||

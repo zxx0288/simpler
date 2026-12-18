@@ -10,6 +10,7 @@
  */
 #include "device_runner.h"
 #include "dma_trace.h"
+#include "hardware_defaults.h"
 #include "barrier_trace.h"
 #include <cstdlib>
 #include "calendar_sync_records.h"
@@ -43,7 +44,7 @@ wse::SramRegion calendar_region(wse::SramRegion sync, uint32_t cores) {
 // Admission has validated these immutable tables. The pipeline slot retains
 // its descriptor until drain finishes, including when another slot is bound.
 bool write_calendar(
-    const std::filesystem::path &directory, const WseGraphDescriptor &descriptor, uint64_t epoch,
+    const std::filesystem::path &directory, const WseGraphDescriptor &descriptor, uint64_t pe_start_ns,
     const WseSyncWord *words, uint64_t word_count
 ) {
     const auto *base = reinterpret_cast<const std::byte *>(&descriptor);
@@ -57,7 +58,7 @@ bool write_calendar(
         if (words[i].role == WseSyncRole::COMPLETION) completions[words[i].task] = &words[i];
     }
     std::ofstream out(directory / "calendar.json");
-    out << "{\"epoch\":" << epoch << ",\"cores\":[";
+    out << "{\"pe_start_ns\":" << pe_start_ns << ",\"cores\":[";
     for (uint32_t core = 0; core < descriptor.calendar_core_count; ++core) {
         out << (core ? ",[" : "[");
         for (uint32_t i = indices[core]; i < indices[core + 1]; ++i) {
@@ -127,8 +128,26 @@ extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_wind
                  : "memory");
 }
 extern "C" __attribute__((visibility("default"), noinline)) void
+wse_memory_peer_window(uint64_t owner, uint32_t device, int32_t core, uint64_t base, uint64_t bytes) {
+    asm volatile("" : : "r"(owner), "r"(device), "r"(core), "r"(base), "r"(bytes) : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void
 wse_memory_gm_window(uint64_t owner, uint32_t domain, uint64_t base, uint64_t bytes, uint64_t file_offset) {
     asm volatile("" : : "r"(owner), "r"(domain), "r"(base), "r"(bytes), "r"(file_offset) : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_gm_grant(
+    uint64_t owner, uint32_t domain, uint64_t base, uint64_t bytes, uint64_t file_offset, uint64_t mapping_id,
+    uint64_t source_byte_origin, uint64_t source_capacity
+) {
+    asm volatile(""
+                 :
+                 : "r"(owner), "r"(domain), "r"(base), "r"(bytes), "r"(file_offset), "r"(mapping_id),
+                   "r"(source_byte_origin), "r"(source_capacity)
+                 : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void
+wse_memory_gm_unmap(uint64_t owner, uint64_t mapping_id) {
+    asm volatile("" : : "r"(owner), "r"(mapping_id) : "memory");
 }
 extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_close(uint64_t owner) {
     asm volatile("" : : "r"(owner) : "memory");
@@ -143,8 +162,7 @@ struct DeviceRunner::ActiveRun {
     wse::DmaTrace dma_trace;
     SimThreadStartGate startup;
     WseRun *state{nullptr};
-    uint64_t epoch{0};
-    uint32_t pipeline_slot{0};
+    const PreparedExecution *owner{nullptr};
     uint64_t expected{0};
     std::chrono::steady_clock::time_point started;
     std::vector<std::thread> threads;
@@ -162,7 +180,8 @@ void DeviceRunner::bind_group_memory(int32_t id) {
     sram_.bind_group_memory(id);
     const auto group = sram_.device_group();
     group_service_ = std::make_unique<wse::GroupService>(
-        group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, sram_.core_count(), id
+        group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, sram_.core_count(), id,
+        wse::DEVICES_PER_GM_DOMAIN
     );
 }
 DeviceRunner::DeviceRunner() = default;
@@ -178,14 +197,13 @@ void DeviceRunner::initialize_fixed_memory() {
         const auto cores = sram_.core_count();
         const auto sync = sram_.sync_region();
         const auto calendar = calendar_region(sync, cores);
-        std::vector<wse::MemoryWindow> windows;
-        windows.reserve(cores);
+        const auto windows = sram_.allocations();
         dma_engines_.reserve(cores);
-        for (uint32_t core = 0; core < cores; ++core)
-            windows.push_back(sram_.window(core));
         const auto home_gm = sram_.window(wse::GLOBAL_MEMORY);
         for (uint32_t core = 0; core < cores; ++core)
-            dma_engines_.push_back(std::make_unique<wse::DmaEngine>(core, windows, home_gm));
+            dma_engines_.push_back(
+                std::make_unique<wse::DmaEngine>(core, windows, home_gm, wse::DEVICES_PER_GM_DOMAIN)
+            );
         const auto backing = sram_.global_memory_backing();
         wse_memory_open(device_id_, backing.domain_id, backing.file_device, backing.file_inode);
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
@@ -193,6 +211,14 @@ void DeviceRunner::initialize_fixed_memory() {
             if (window.bytes) caller_device_buffers_.record(reinterpret_cast<void *>(window.base), window.bytes);
             if (core >= 0 && window.bytes) wse_memory_window(owner, core, window.base, window.bytes, window.bytes, 0);
         }
+        for (const auto &source : sram_.allocations())
+            if (source.device_id != uint32_t(device_id_))
+                wse_memory_peer_window(owner, source.device_id, source.owner % cores, source.base, source.bytes);
+        for (const auto &source : sram_.kernel_sync_windows())
+            if (source.device_id != uint32_t(device_id_))
+                wse_memory_peer_window(
+                    owner, source.device_id, SYNC_TRACE_WINDOW, source.window.base, source.window.bytes
+                );
         for (const auto &gm : sram_.global_memory_windows()) {
             if (gm.window.bytes)
                 wse_memory_gm_window(owner, gm.domain_id, gm.window.base, gm.window.bytes, gm.file_offset);
@@ -210,12 +236,40 @@ void DeviceRunner::initialize_fixed_memory() {
 void DeviceRunner::clear_fixed_memory() {
     dma_engines_.clear();
     if (!sram_.committed_bytes()) return;
+    for (const auto &window : sram_.global_memory_windows())
+        if (window.mapping_id) release_gm_range(window.mapping_id);
     for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
         const auto window = sram_.window(core);
         if (window.bytes) caller_device_buffers_.forget_if_unborrowed(reinterpret_cast<void *>(window.base));
     }
     wse_memory_close(sram_.window(0).base);
     sram_.clear();
+}
+
+wse::MemoryWindow
+DeviceRunner::import_gm_range(uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes) {
+    const auto previous = sram_.global_memory_windows();
+    const auto result = sram_.import_gm(token, source_device, offset, bytes);
+    const bool existed = std::any_of(previous.begin(), previous.end(), [token](const auto &window) {
+        return window.mapping_id == token;
+    });
+    if (!existed)
+        for (const auto &window : sram_.global_memory_windows())
+            if (window.mapping_id == token)
+                wse_memory_gm_grant(
+                    sram_.window(0).base, window.domain_id, window.window.base, window.window.bytes, window.file_offset,
+                    token, window.source_byte_origin, sram_.window(wse::GLOBAL_MEMORY).bytes
+                );
+    return result;
+}
+
+void DeviceRunner::release_gm_range(uint64_t token) {
+    const auto previous = sram_.global_memory_windows();
+    sram_.unmap_gm(token);
+    if (std::any_of(previous.begin(), previous.end(), [token](const auto &window) {
+            return window.mapping_id == token;
+        }))
+        wse_memory_gm_unmap(sram_.window(0).base, token);
 }
 
 void *DeviceRunner::allocate_graph_storage(size_t bytes) { return host_graph_storage_.alloc(bytes); }
@@ -226,12 +280,12 @@ void *DeviceRunner::acquire_child_memory_host_view(void *ptr, size_t bytes) {
     return ptr;
 }
 int DeviceRunner::device_memset(void *ptr, int value, size_t bytes) {
-    sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes);
+    sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes, true);
     return WseHostRunner::device_memset(ptr, value, bytes);
 }
 void DeviceRunner::free_tensor(void *ptr) { host_graph_storage_.free(ptr); }
 int DeviceRunner::copy_to_device(void *ptr, const void *host, size_t bytes) {
-    sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes);
+    sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes, true);
     const int rc = WseHostRunner::copy_to_device(ptr, host, bytes);
     if (!rc && bytes) wse_memory_copy(true, ptr, bytes);
     return rc;
@@ -247,10 +301,6 @@ int DeviceRunner::prepare_launch_shape(Runtime &runtime, const CallConfig &confi
     const uint32_t cores = sram_.core_count();
     if (cores < 1) {
         LOG_ERROR("WSE requires at least one configured Core (core_count=%u)", cores);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (config.aicpu_thread_num != 0) {
-        LOG_ERROR("WSE requires aicpu_thread_num=0 (got %d)", config.aicpu_thread_num);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (config.enable_chip_swimlane < 0 ||
@@ -304,15 +354,15 @@ int DeviceRunner::ensure_binaries_loaded() {
 }
 
 int DeviceRunner::prepare_execution(
-    Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
-    const NativeRunDescriptor &native, std::unique_ptr<wse::GroupRun> admission, std::unique_ptr<PreparedExecution> *out
+    Runtime &runtime, const CallConfig &config, const NativeRunIdentity &identity, const NativeRunDescriptor &native,
+    std::unique_ptr<wse::GroupRun> admission, std::unique_ptr<PreparedExecution> *out
 ) {
     if (!out || *out || active_run_) return PTO_RUNTIME_ERR_INTERNAL;
     if (int rc = ensure_device_initialized(); rc != 0) return rc;
     if (int rc = ensure_binaries_loaded(); rc != 0) return rc;
     if (int rc = validate_active_callable(runtime); rc != 0) return rc;
     apply_call_config(config);
-    auto prepared = std::make_unique<PreparedExecution>(identity, runtime, config, slot);
+    auto prepared = std::make_unique<PreparedExecution>(identity, runtime, config);
     prepared->num_aicore = runtime.get_worker_count();
     prepared->launch_aicpu_num = 0;
     auto *descriptor =
@@ -350,7 +400,7 @@ int DeviceRunner::prepare_execution(
     const auto group_port = run->groups ? run->groups->port() : wse::GroupPort{};
     char error[512]{};
     run->state = create_run_(
-        descriptor, prepared->num_aicore / WSE_PE_PER_CORE, identity.run_epoch, regions.data(), regions.size(),
+        descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), wse::DEVICES_PER_GM_DOMAIN,
         allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
         ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port
     );
@@ -392,12 +442,11 @@ int DeviceRunner::prepare_execution(
             );
     }
     std::vector<uint64_t> used;
-    used.reserve(regions.size());
-    for (uint32_t core = 0; core < regions.size(); ++core)
+    used.reserve(sram_.core_count());
+    for (uint32_t core = 0; core < sram_.core_count(); ++core)
         used.push_back(runtime_used_(run->state, core));
     sram_.set_runtime_used(used);
-    run->epoch = identity.run_epoch;
-    run->pipeline_slot = slot;
+    run->owner = prepared.get();
     run->expected = descriptor->expected_tasks;
     completion_.reset(prepared->num_aicore);
     if (run->groups) run->groups->prepared();
@@ -456,15 +505,15 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
 
 int DeviceRunner::poll_execution(const ActiveExecution &) { return completion_.poll(); }
 
-int DeviceRunner::request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) {
-    if (!active_run_ || !run_epoch || active_run_->epoch != run_epoch || active_run_->pipeline_slot != pipeline_slot)
-        return PTO_RUNTIME_ERR_INVALID_STATE;
+int DeviceRunner::request_peer_cancel(const ActiveExecution &active) {
+    if (!active_run_ || active_run_->owner != active.prepared.get()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (completion_.poll() == SIMPLER_NATIVE_RUN_POLL_NOT_READY) cancel_run_(active_run_->state);
     return 0;
 }
 
 DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
-    if (!active_run_ || !active.prepared) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
+    if (!active_run_ || active_run_->owner != active.prepared.get())
+        return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     auto cleanup = RAIIScopeGuard([&] {
         cleanup_run();
     });
@@ -479,6 +528,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL, true);
     const auto &config = active.prepared->config;
     if (config.output_prefix[0]) {
+        const auto pe_start_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(active_run_->started.time_since_epoch()).count();
         std::error_code error;
         std::filesystem::create_directories(config.output_prefix, error);
         if (error) {
@@ -490,10 +541,10 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         );
         const auto sync_word_count = active_run_->words.size();
         const auto *sync_words = active_run_->words.data();
-        if (!write_calendar(config.output_prefix, *descriptor, active_run_->epoch, sync_words, sync_word_count))
+        if (!write_calendar(config.output_prefix, *descriptor, pe_start_ns, sync_words, sync_word_count))
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         std::ofstream trace(std::filesystem::path(config.output_prefix) / "wse_events.jsonl");
-        trace << "{\"epoch\":" << active_run_->epoch << ",\"expected_tasks\":" << active_run_->expected
+        trace << "{\"pe_start_ns\":" << pe_start_ns << ",\"expected_tasks\":" << active_run_->expected
               << ",\"core_count\":" << active.prepared->num_aicore / WSE_PE_PER_CORE;
         if (config.enable_chip_swimlane) trace << ",\"clock\":\"CLOCK_MONOTONIC\",\"timestamp_unit\":\"ns\"";
         trace << "}\n";
@@ -527,6 +578,14 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
                    << ",\"runtime_base\":" << sram_.regions()[core].runtime_base << ",\"runtime_used\":" << info[6]
                    << ",\"control_address\":" << control_address_(active_run_->state, core) << "}";
         }
+        memory << "],\"sram_domain_windows\":[";
+        bool first_sram = true;
+        for (const auto &allocation : sram_.allocations()) {
+            memory << (first_sram ? "" : ",") << "{\"device_id\":" << allocation.device_id
+                   << ",\"core\":" << allocation.owner % sram_.core_count() << ",\"base\":" << allocation.base
+                   << ",\"bytes\":" << allocation.bytes << "}";
+            first_sram = false;
+        }
         const auto global = sram_.window(wse::GLOBAL_MEMORY);
         const auto sync = sram_.sync_region();
         const auto calendar = calendar_region(sync, sram_.core_count());
@@ -536,7 +595,9 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         for (const auto &gm : sram_.global_memory_windows()) {
             if (!gm.window.bytes) continue;
             memory << (first_gm ? "" : ",") << "{\"gm_domain_id\":" << gm.domain_id << ",\"base\":" << gm.window.base
-                   << ",\"bytes\":" << gm.window.bytes << ",\"backing_offset\":" << gm.file_offset << "}";
+                   << ",\"bytes\":" << gm.window.bytes << ",\"backing_offset\":" << gm.file_offset
+                   << ",\"mapping_id\":" << gm.mapping_id << ",\"source_byte_origin\":" << gm.source_byte_origin
+                   << ",\"read_only\":" << gm.read_only << "}";
             first_gm = false;
         }
         memory << "],\"sync_memory\":{\"base\":" << sync.base << ",\"bytes\":" << sync.capacity
@@ -561,8 +622,9 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         if (!memory) return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         if (config.enable_chip_swimlane &&
             !wse::write_swimlane_records(
-                config.output_prefix, *descriptor, active_run_->epoch, config.enable_chip_swimlane, active_run_->state,
-                run_events_, sync_records_, &active_run_->dma_trace
+                config.output_prefix, *descriptor, pe_start_ns, config.enable_chip_swimlane, active_run_->state,
+                run_events_, sync_records_, &active_run_->dma_trace,
+                active_run_->trace ? active_run_->trace->filename() : nullptr
             )) {
             LOG_ERROR("Failed to write WSE swimlane records in %s", config.output_prefix);
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);

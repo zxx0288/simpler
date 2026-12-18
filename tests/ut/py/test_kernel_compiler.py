@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for KernelCompiler host toolchain selection."""
 
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -192,11 +194,14 @@ def test_sim_target_flag_matches_platform_in_command_and_cache(
 
     monkeypatch.setattr(kernel_compiler.sys, "platform", host_platform)
     assert compiler.compile_incore(str(source), core_type=core_type, pto_isa_root=str(tmp_path)) == b"compiled"
-    cache_flags = compiler.incore_compile_cache_token(core_type)["flags"]
+    token = compiler.incore_compile_cache_token(core_type)
+    assert token["linker"] is None
+    cache_flags = token["flags"]
     assert isinstance(cache_flags, list)
     command_flags = captured["cmd"][1 : 1 + len(cache_flags)]
 
     assert command_flags == cache_flags
+    assert "-ffunction-sections" not in cache_flags
     assert cache_flags.count(expected_target) == 1
     assert other_target not in cache_flags
     assert ("-Wl,-U,_pto_cpu_sim_cancel_requested" in cache_flags) == (
@@ -241,6 +246,51 @@ def test_incore_cache_includes_rdma_backend_by_architecture(monkeypatch, platfor
     assert compiler.incore_compile_cache_token("aiv") != default
 
 
+@pytest.mark.parametrize("platform", ["a5", "a2a3"])
+@pytest.mark.parametrize("link_fails", [False, True])
+def test_incore_linker_orders_entry_and_cleans_up(monkeypatch, tmp_path, platform, link_fails):
+    from simpler_setup import kernel_compiler  # noqa: PLC0415
+
+    compiler = kernel_compiler.KernelCompiler.__new__(kernel_compiler.KernelCompiler)
+    compiler.platform = platform
+    compiler.project_root = tmp_path
+    compiler.ccec = SimpleNamespace(cxx_path="ccec", linker_path="ld.lld", get_compile_flags=lambda **_: [])
+    monkeypatch.setattr(kernel_compiler, "_executable_cache_identity", lambda path: path)
+    token = compiler.incore_compile_cache_token("aiv")
+    flags = token["flags"]
+    assert isinstance(flags, list)
+    assert "-ffunction-sections" in flags
+    linker = token["linker"]
+    assert isinstance(linker, dict)
+    scripts = []
+
+    def run(cmd, *args, **kwargs):
+        output = Path(cmd[cmd.index("-o") + 1])
+        if cmd[0] == "ccec":
+            assert cmd[1 : 1 + len(flags)] == flags
+            output.write_bytes(b"object")
+            return
+        assert cmd[:3] == ["ld.lld", "-e", "kernel_entry"]
+        script = Path(cmd[cmd.index("-T") + 1])
+        scripts.append(script)
+        assert script.read_text() == linker["script"]
+        if link_fails:
+            raise RuntimeError("link failed")
+        output.write_bytes(b"linked")
+
+    monkeypatch.setattr(compiler, "_run_subprocess", run)
+    source = tmp_path / "kernel.cpp"
+    source.touch()
+    if link_fails:
+        with pytest.raises(RuntimeError, match="link failed"):
+            compiler.compile_incore(str(source), pto_isa_root=str(tmp_path))
+    else:
+        assert compiler.compile_incore(str(source), pto_isa_root=str(tmp_path), build_dir=str(tmp_path)) == b"linked"
+    (script,) = scripts
+    assert not script.exists()
+    assert compiler.incore_compile_cache_token("aiv") == token
+
+
 def test_compiler_subprocess_runs_from_checkout_root(monkeypatch):
     from simpler_setup import kernel_compiler  # noqa: PLC0415
     from simpler_setup.environment import PROJECT_ROOT  # noqa: PLC0415
@@ -275,3 +325,99 @@ def test_compile_cache_token_preserves_every_incore_toolchain_token(monkeypatch)
     token = compiler.compile_cache_token("host_build_graph", ["aiv", "aic"])
 
     assert token["incore"] == {"variants": [tokens["aic"], tokens["aiv"]]}
+
+
+def test_hbg_orchestration_flags_keep_assertions_enabled_without_ndebug():
+    from simpler_setup import kernel_compiler  # noqa: PLC0415
+
+    compiler = kernel_compiler.KernelCompiler("a5sim")
+    toolchain = compiler._orchestration_toolchain("host_build_graph")
+    flags = compiler._orchestration_runtime_compile_flags(toolchain, "host_build_graph")
+
+    assert "-Os" in flags
+    assert "-fvisibility-inlines-hidden" in flags
+    assert "-O3" not in flags
+    assert "-DNDEBUG" not in flags
+
+    tmr_toolchain = compiler._orchestration_toolchain("tensormap_and_ringbuffer")
+    tmr_flags = compiler._orchestration_runtime_compile_flags(tmr_toolchain, "tensormap_and_ringbuffer")
+    assert "-O3" in tmr_flags
+    assert "-Os" not in tmr_flags
+    assert "-fvisibility-inlines-hidden" not in tmr_flags
+
+
+def test_hbg_orchestration_so_enforces_tensor_debug_asserts(tmp_path, monkeypatch):
+    import os  # noqa: PLC0415
+
+    from simpler_setup import kernel_compiler  # noqa: PLC0415
+
+    monkeypatch.setattr(kernel_compiler.KernelCompiler, "_sanitizers", "")
+
+    src = tmp_path / "tensor_assert_probe.cpp"
+    src.write_text(
+        """
+#include <cstdint>
+#include <cstdio>
+#include "host_build_graph/tensor.h"
+
+extern "C" int trigger_invalid_slice() {
+    uint32_t buf[8] = {};
+    const uint32_t shape[] = {8};
+    auto t = simpler::hbg::make_tensor_external(buf, shape, 1, DataType::FLOAT32);
+    try {
+        volatile auto bad = t.slice(0, 0, 4, 0).extent_elem_cache;
+        (void)bad;
+    } catch (const AssertionError &e) {
+        std::fputs(e.condition(), stderr); std::fputc(10, stderr);
+        std::fflush(stderr);
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" int trigger_oob_view() {
+    uint32_t buf[8] = {};
+    const uint32_t shape[] = {8};
+    const uint32_t vshape[] = {4};
+    const uint32_t voff[] = {6};
+    auto t = simpler::hbg::make_tensor_external(buf, shape, 1, DataType::FLOAT32);
+    try {
+        volatile auto bad = t.view(vshape, voff).extent_elem_cache;
+        (void)bad;
+    } catch (const AssertionError &e) {
+        std::fputs(e.condition(), stderr); std::fputc(10, stderr);
+        std::fflush(stderr);
+        return 1;
+    }
+    return 0;
+}
+"""
+    )
+
+    compiler = kernel_compiler.KernelCompiler("a5sim")
+    so_bytes = compiler.compile_orchestration("host_build_graph", str(src))
+    so_path = tmp_path / "tensor_assert_probe.so"
+    so_path.write_bytes(so_bytes)
+
+    child_env = {**os.environ, "PATH": ""}
+    for symbol, expected_cond in [
+        ("trigger_invalid_slice", "step >= 1"),
+        ("trigger_oob_view", "view_offsets"),
+    ]:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    f"import ctypes, sys; lib = ctypes.CDLL({str(so_path)!r}); "
+                    f"lib.{symbol}.restype = ctypes.c_int; sys.exit(lib.{symbol}())"
+                ),
+            ],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 1, f"{symbol} exited {proc.returncode} (expected 1):\n{proc.stderr}"
+        assert expected_cond in proc.stderr, f"{symbol} failed without expected assertion diagnostic:\n{proc.stderr}"

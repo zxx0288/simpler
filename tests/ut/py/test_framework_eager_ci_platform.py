@@ -51,11 +51,6 @@ def test_setup_selects_only_the_validated_build_target(tmp_path, platform_name):
         assert result.returncode == 0, result.stderr
         assert output.read_text() == f"build_target=build_package_{platform_name}\n"
         install = next(step for step in action["runs"]["steps"] if "Install isolated" in step["name"])
-        preparation = next(
-            step for step in action["runs"]["steps"] if step.get("uses") == "./.github/actions/setup-a2a3-rdma"
-        )
-        assert preparation["if"] == "inputs.platform == 'a2a3'"
-        assert action["runs"]["steps"].index(preparation) < action["runs"]["steps"].index(install)
         assert install["env"]["BUILD_TARGET"] == "${{ steps.platform.outputs.build_target }}"
         assert '--config-settings="build.targets=$BUILD_TARGET"' in install["run"]
     else:
@@ -407,7 +402,7 @@ def test_each_caller_routes_both_platforms_to_the_same_reusable_workflow(caller)
             assert "outputs.st_affected == 'true'" in job["if"]
             assert job["needs"] == ["detect-changes", "pre-commit"]
             if platform_name == "a5":
-                assert job["with"]["ref"] == "${{ github.sha }}"
+                assert job["with"]["ref"] == "${{ needs.detect-changes.outputs.checkout_sha }}"
     workflow = _yaml(_WORKFLOW)
     assert workflow["jobs"]["run"]["timeout-minutes"] == (
         "${{ inputs.job_timeout_minutes || (inputs.platform == 'a5' && 60 || 45) }}"

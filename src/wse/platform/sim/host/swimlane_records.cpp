@@ -116,7 +116,7 @@ bool DmaTrace::write(std::ostream &out) const {
             const auto &t = e.transfer;
             out << ",\"slot\":" << e.event.slot;
             if (e.src_core == GLOBAL_MEMORY) out << ",\"src_gm_domain_id\":" << gm_domain_id;
-            else out << ",\"src_core\":" << e.src_core;
+            else out << ",\"src_core\":" << e.src_core << ",\"src_device_id\":" << e.src_device;
             out << ",\"src_offset\":" << e.src_offset << ",\"dst_offset\":" << e.dst_offset << ",\"rows\":" << t.rows
                 << ",\"row_bytes\":" << t.row_bytes << ",\"src_stride_bytes\":" << t.src_stride_bytes
                 << ",\"dst_stride_bytes\":" << t.dst_stride_bytes;
@@ -131,9 +131,9 @@ bool DmaTrace::write(std::ostream &out) const {
 }
 
 bool write_swimlane_records(
-    const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t epoch, int32_t level,
+    const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t pe_start_ns, int32_t level,
     const WseRun *run, decltype(&wse_run_events) run_events, decltype(&wse_sync_records) sync_records,
-    const DmaTrace *dma
+    const DmaTrace *dma, const char *barrier_file
 ) {
     const auto target = output_dir / "chip_swimlane_records.json";
     static std::atomic<uint64_t> next_file{0};
@@ -149,8 +149,9 @@ bool write_swimlane_records(
     out << "{\"chip_swimlane_level\":" << level << ",\"metadata\":{\"platform\":\"" << SIMPLER_PLATFORM_NAME
         << "\",\"runtime\":\"" << SIMPLER_RUNTIME_NAME
         << "\",\"scheduler_model\":\"calendar\",\"wse_swimlane_version\":2,"
-           "\"device_clock_domain\":\"host_monotonic_ns\",\"run_epoch\":"
-        << epoch << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE;
+           "\"device_clock_domain\":\"host_monotonic_ns\",\"pe_start_ns\":"
+        << pe_start_ns << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE;
+    if (barrier_file && *barrier_file) out << ",\"barrier_files\":[\"" << barrier_file << "\"]";
     const char *id = std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID");
     const std::string_view capture_id = id ? id : "";
     const bool native_capture =

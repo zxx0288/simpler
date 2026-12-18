@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -84,6 +85,8 @@ enum class MailboxState : int32_t {
     ACTIVATE = 11,
     PREPARE_READY = 12,
     TASK_ENDED = 13,
+    ACTIVE_PREPARE_READY = 14,
+    CANCEL_STAGED = 15,
 };
 
 enum class MailboxPreparationDisposition : int32_t {
@@ -101,7 +104,7 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 8;
+static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 11;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
@@ -135,7 +138,7 @@ constexpr size_t mailbox_run_entry_count(size_t granted_sets) { return granted_s
  * One run's whole cross-process state, for its whole life.
  *
  * Separate from the request frame that delivered it, which is the point: a
- * 64 KiB frame is held only for the hand-off, and this ~360 B entry is held for
+ * 64 KiB frame is held only for the hand-off, and this small entry is held for
  * the run. POD and contiguous — it is written by a parent and read by its forked
  * child, so it carries no pointer and no C++ type with a vtable or an allocator.
  *
@@ -160,8 +163,6 @@ struct MailboxRunEntry {
        level, not a pulse: the parent compares it with the generation of the
        frame it published, so a missed observation is impossible. */
     uint64_t frame_consumed_generation;
-    /* Child, on activation. */
-    uint64_t run_epoch;
     /* Parent, before publishing; the identity the child checks its frame against. */
     uint64_t protocol;
     uint64_t run_id;
@@ -183,17 +184,20 @@ struct MailboxRunEntry {
     int32_t observation_requested;
     /* Parent, identity-checked while occupied. Read by the child's native wait. */
     int32_t peer_cancel_requested;
+    /* Parent, identity-checked: no earlier dispatch can still arrive. This
+       permits native preparation only; activation has its own protocol. */
+    int32_t prepare_ordered;
+    /* Per generation the parent grants held enqueue after resource sealing
+       (0 -> 1). The child acknowledges successful device submission (1 -> 2).
+       Both nonzero values preserve the grant until the entry is retired. */
+    int32_t enqueue_before_success;
 };
 static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,
     "a run-state entry crosses a process boundary, so it must be POD and position-independent"
 );
-// This layout carries no version field, and `validate_mailbox_region` checks a
-// mapping against the `sizeof` of the process doing the checking — so both ends
-// of a version-skewed pair accept their own mapping and then disagree about
-// where a field starts. Parent and child are the same build here, which is what
-// makes that safe; a deployment that could pair different builds needs a
-// negotiated version before this struct grows again.
+// Parent and forked child share a build. Reading the protocol word itself
+// already requires both sides to agree on this layout.
 
 /** Stride between entries. Rounded up so every entry keeps 8-byte field alignment. */
 static constexpr size_t MAILBOX_RUN_ENTRY_STRIDE = (sizeof(MailboxRunEntry) + 63) & ~size_t{63};
@@ -206,7 +210,7 @@ static constexpr size_t MAILBOX_RUN_ENTRY_TABLE_OFFSET = MAILBOX_FRAME_SIZE * (1
  *
  * One control frame, `MAILBOX_REQUEST_FRAMES` request frames, and one run-state
  * entry per run the endpoint may hold plus the hand-offs in flight. Only the
- * entry table grows with the grant, so a deeper context costs ~360 B per run
+ * entry table grows with the grant, so a deeper context costs 384 B per run
  * rather than 64 KiB. The Python facade that creates the shared-memory region
  * reads this through the same binding, so both ends derive the size from one
  * place.
@@ -510,6 +514,7 @@ struct WorkerDispatch {
     int32_t group_index{0};
     uint64_t dispatch_id{0};
     bool prepare_only{false};
+    bool active_prepare{false};
 };
 
 enum class WorkerProgressKind : int32_t {
@@ -542,8 +547,18 @@ struct WorkerEndpointCaps {
     bool supports_control{true};
     uint32_t max_inflight_tasks{1};
     bool supports_frame_staging{false};
+    bool supports_cohort_prepare{false};
     bool supports_host_staging{false};
+    bool supports_host_none{false};
+    bool supports_host_stage_barrier{false};
+    bool local_host{false};
     std::string transport{"local-mailbox"};
+};
+
+// The endpoint refused this task before publication and remains usable.
+class TaskPublicationRefused : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
 };
 
 class WorkerEndpoint {
@@ -551,6 +566,7 @@ public:
     virtual ~WorkerEndpoint() = default;
 
     virtual const WorkerEndpointCaps &caps() const = 0;
+    virtual const char *task_publication_blocker() { return nullptr; }
 
     // Every endpoint is progress-driven by the Scheduler without a blocking
     // call per frame. submit_progress publishes one complete frame;
@@ -577,8 +593,12 @@ public:
      * An endpoint whose transport is not bounded reports no limit.
      */
     virtual size_t available_request_transport();
+    virtual size_t available_staging_transport() { return available_request_transport(); }
     virtual bool poll_progress(WorkerEndpointProgress &progress);
+    virtual void cancel_staged_progress(RunId run_id);
     virtual bool activate_progress(RunId run_id);
+    virtual bool authorize_preparation(RunId run_id);
+    virtual bool authorize_held_enqueue(RunId run_id);
     virtual void request_progress_stop() noexcept;
     virtual void request_observation(RunId) {}
     virtual void request_peer_cancel(RunId) {}
@@ -671,14 +691,18 @@ public:
     // checks that turn a child that dies before publishing TASK_DONE /
     // CONTROL_DONE into a reported failure instead of an endless spin-poll.
     LocalMailboxEndpoint(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
+        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     size_t available_request_transport() override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
+    void cancel_staged_progress(RunId run_id) override;
     bool activate_progress(RunId run_id) override;
+    bool authorize_preparation(RunId run_id) override;
+    bool authorize_held_enqueue(RunId run_id) override;
     void request_progress_stop() noexcept override;
     void request_observation(RunId run_id) override;
     void request_peer_cancel(RunId run_id) override;
@@ -796,6 +820,7 @@ private:
         bool accepted_reported{false};
         bool ended_reported{false};
         bool activation_requested{false};
+        bool cancellation_requested{false};
         bool activation_published{false};
         // The disposition this run was last reported with. A staged run may be
         // prepared later than it was staged — its own predecessor had not
@@ -897,14 +922,29 @@ public:
     }
 
     // Submit a dispatch to the endpoint. Non-blocking.
+    struct ActiveCohortStatus {
+        bool occupied{false};
+        bool awaiting_activation{false};
+        bool staged{false};
+        RunId run_id{INVALID_RUN_ID};
+        MailboxPreparationDisposition disposition{MailboxPreparationDisposition::NONE};
+    };
+
     void dispatch(WorkerDispatch d);
+    void dispatch_active_prepared(WorkerDispatch d);
     void dispatch_prepared(WorkerDispatch d);
     // Complete a slot the scheduler already claimed when publication fails.
     // No endpoint capacity was consumed, but the run-level acceptance waiter
     // still needs its conservative terminal fallback.
     void complete_unpublished(WorkerDispatch d, const std::string &error_message);
     bool has_staged_run(RunId run_id) const;
+    void cancel_staged_run(RunId run_id);
+    bool authorize_preparation(RunId run_id);
+    bool authorize_held_enqueue(RunId run_id);
     bool activate_prepared(RunId run_id);
+    bool activate_active_cohort(RunId run_id);
+    void release_active_cohort();
+    ActiveCohortStatus active_cohort_status() const;
 
     /**
      * Authorize the staged run to launch its device work now, without moving it
@@ -946,7 +986,8 @@ public:
         endpoint_->set_activation_permission(std::move(query));
     }
     void request_observation(RunId run_id) { endpoint_->request_observation(run_id); }
-    void request_peer_cancel(RunId run_id) { endpoint_->request_peer_cancel(run_id); }
+    void request_peer_cancel(RunId run_id);
+    const char *task_publication_blocker() { return endpoint_->task_publication_blocker(); }
     const WorkerEndpointCaps &caps() const;
     int32_t worker_id() const;
 
@@ -1050,18 +1091,16 @@ private:
 
     struct LaneState {
         bool occupied{false};
+        bool awaiting_cohort_activation{false};
+        bool cohort_staged{false};
         bool activation_requested{false};
         // The endpoint owns the sticky intent, including publication delayed
         // until staging. Promotion preserves this fact with the dispatch.
         bool activation_handed_off{false};
         RunId run_id{INVALID_RUN_ID};
         uint64_t dispatch_id{0};
-        // What the child reported it did with the staged frame. Staging admits
-        // both dispositions, and only a natively prepared one holds work that
-        // can be ordered behind another run — a validated-only frame fell back
-        // to depth one and has nothing to launch early. Recorded when the
-        // staging event arrives, so the authorization can refuse rather than
-        // spend an activation the child will decline.
+        // The child may validate a frame without preparing native work.
+        // Only a natively prepared frame can receive early activation.
         MailboxPreparationDisposition preparation_disposition{MailboxPreparationDisposition::NONE};
     };
 
@@ -1133,7 +1172,8 @@ private:
     void release_lane(size_t lane_index, uint64_t dispatch_id);
     void release_lane_unconditional(size_t lane_index);
     void finish_progress_dispatch(const WorkerEndpointProgress &progress);
-    void fail_submission(const WorkerDispatch &dispatch, const std::string &reason);
+    std::optional<WorkerEndpointProgress>
+    fail_submission_locked(const WorkerDispatch &dispatch, const std::string &reason);
     void fail_progress_driver(const std::string &reason) noexcept;
 };
 
@@ -1155,9 +1195,13 @@ public:
     // forked child.
     // `child_pid` is the forked child servicing `mailbox`; pass -1 when the
     // caller owns no waitable child.
-    void add_next_level(void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1);
+    void add_next_level(
+        void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
+    );
     void add_next_level_at(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
+        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
     );
     void add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
     void add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
@@ -1188,13 +1232,19 @@ public:
     WorkerThread *get_worker_by_id(WorkerType type, int32_t worker_id) const;
     std::vector<int32_t> next_level_worker_ids() const;
 
-    // SUB has no worker-selection API. Pick any idle SUB worker not already
-    // selected for the same group dispatch.
+    // Pick an idle SUB worker for an untargeted task or group member.
     WorkerThread *pick_idle_sub_excluding(const std::vector<WorkerThread *> &exclude) const;
 
     bool any_busy() const;
+    bool any_sub_busy() const;
+    size_t cohort_prepare_worker_count() const;
     bool has_staged_run(RunId run_id) const;
+    void cancel_staged_run(RunId run_id);
+    bool authorize_preparation(RunId run_id);
+    bool authorize_held_enqueue(RunId run_id);
     bool activate_prepared_run(RunId run_id);
+    bool activate_active_cohort(RunId run_id);
+    void release_all_active_cohorts();
     /** @see WorkerThread::authorize_staged_launch. */
     bool authorize_staged_launch(RunId run_id);
 
@@ -1268,7 +1318,7 @@ public:
     std::vector<std::string> broadcast_unregister_all(const uint8_t *digest);
     std::vector<ControlResult> broadcast_control_all(
         WorkerType type, uint64_t sub_cmd, const void *payload, size_t payload_size, const uint8_t *digest,
-        double timeout_s
+        double timeout_s, const std::vector<int32_t> &selected = {}
     );
 
 private:
@@ -1281,6 +1331,7 @@ private:
         size_t mailbox_bytes{0};
         int child_pid{-1};
         uint32_t granted_sets{1};
+        bool supports_cohort_prepare{false};
     };
     struct LocalSubEntry {
         void *mailbox{nullptr};

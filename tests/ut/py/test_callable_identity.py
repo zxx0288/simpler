@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.shared_memory import SharedMemory
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -69,11 +71,14 @@ from simpler.task_interface import (
     get_element_size,
 )
 from simpler.worker import (
+    _CTRL_OFF_ARG0,
+    _CTRL_SHM_NAME_BYTES,
+    _OFF_ARGS,
     RemoteCallable,
     RemoteWorkerSpec,
     Worker,
+    _ctrl_payload,
     _pack_py_callable_payload,
-    _read_raw_payload_from_shm,
 )
 
 _LOCAL_REF_BID = itertools.count(1)
@@ -518,17 +523,24 @@ def test_python_import_descriptor_hash_is_stable():
 def test_raw_control_payload_uses_explicit_size():
     payload = b"tests.ut.py.test_callable_identity:_remote_inner_sub_noop"
     shm = SharedMemory(create=True, size=len(payload) + 16)
-    shm_buf = None
     try:
-        shm_buf = shm.buf
-        assert shm_buf is not None
-        shm_buf[: len(payload)] = payload
-        shm_buf[len(payload) :] = b"\x00" * (len(shm_buf) - len(payload))
+        assert shm.buf is not None
+        shm.buf[: len(payload)] = payload
+        frame = bytearray(_OFF_ARGS + _CTRL_SHM_NAME_BYTES)
+        struct.pack_into("Q", frame, _CTRL_OFF_ARG0, len(payload))
+        frame[_OFF_ARGS : _OFF_ARGS + len(shm.name)] = shm.name.encode()
+        with _ctrl_payload(memoryview(frame), what="Python callable") as staged:
+            assert bytes(staged) == payload
+        with pytest.raises(ValueError, match="released memoryview"):
+            bytes(staged)
 
-        assert _read_raw_payload_from_shm(shm.name, len(payload)) == payload
+        struct.pack_into("Q", frame, _CTRL_OFF_ARG0, shm.size + 1)
+        with (
+            pytest.raises(RuntimeError, match="exceeds staged shm"),
+            _ctrl_payload(memoryview(frame), what="Python callable"),
+        ):
+            pytest.fail("oversized payload was accepted")
     finally:
-        if shm_buf is not None:
-            shm_buf.release()
         shm.close()
         shm.unlink()
 
@@ -615,16 +627,14 @@ def test_remote_worker_id_stays_stable_when_local_worker_is_added_later(monkeypa
         def add_next_level_worker_at(self, *args):
             pass
 
-        def configure_pipeline_depth(self, depth, pending_depth=0, launch_depth=1):
+        def configure_pipeline_depth(self, depth):
             self.pipeline_depth = depth
-            self.pending_run_depth = pending_depth
-            self.launch_depth = launch_depth
 
         def init(self):
             pass
 
         def get_orchestrator(self):
-            return None
+            return SimpleNamespace(_cancel_wait_any=lambda: None)
 
         def check_control_payloads_retired(self):
             pass
@@ -3109,25 +3119,29 @@ def test_remote_register_commit_exception_aborts_prepared_and_marks_uncertain():
 def test_declared_l4_releases_chip_registry_on_last_handle():
     worker = Worker(
         level=4,
-        deployment={"children": [{"device_ids": [0], "platform": "a2a3sim"}]},
+        platform="a2a3sim",
+        deployment={"children": [{"device_ids": [0]}, {"num_sub_workers": 1}, {"role": "subworker"}]},
     )
     native = MagicMock()
     active = set()
     prepared = set()
 
     def prepare(worker_id, registry, kind, _payload, digest):
+        assert worker_id == 0
         assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
         assert digest not in active
         prepared.add(digest)
         return _FakeRemoteControlResult(worker_id)
 
     def commit(worker_id, registry, kind, digest):
+        assert worker_id == 0
         assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
         prepared.remove(digest)
         active.add(digest)
         return _FakeRemoteControlResult(worker_id)
 
     def unregister(worker_id, registry, kind, digest):
+        assert worker_id == 0
         assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
         active.remove(digest)
         return _FakeRemoteControlResult(worker_id)

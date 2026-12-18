@@ -1,12 +1,23 @@
 # WSE simulation
 
 For orchestration-defined groups and reusable in-kernel `group.sync()`, see
-[in-kernel groups](groups-and-peer-dma.md). Peer-Device SRAM DMA remains deferred.
+[in-kernel groups](groups-and-peer-dma.md). For direct DMA from same-domain peer SRAM,
+see [DMA sources and completion](sram.md#asynchronous-dma-reads-into-local-sram).
 
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
 `host_build_graph` on the Host and a homogeneous Core/PE executor on the CPU.
 There is no AICPU component or WSE-specific Python binding. Applications use the
 ordinary `Worker`, `Buffer`, `TaskArgs`, `CallConfig` and `RunHandle` interfaces.
+
+The Host joins the PE threads, checks their return codes and verifies the
+completed task count against the graph. The native call keeps its completion
+status through finalization. After the PE threads finish and the host joins
+them, a late peer cancellation has no effect on the result or on a subsequent
+poll. A successor may reuse the execution slot after
+physical retirement, while each outstanding call keeps the context open for
+late observation and output delivery. WSE does not publish a separate AICPU
+result record. The scheduler and Group services keep their own execution
+identity for graph validation and coordination.
 
 ## Build and test
 
@@ -140,13 +151,13 @@ The WSE test runner and the Qwen decode example accept three independent switche
 | ------ | ------------ | ------ |
 | `--enable-chip-swimlane [0–4]` | PE kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
 | `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, and DMA payloads. | The same Perfetto trace and `wse_memory_report.html` |
-| `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and Device-local Group barrier rounds. | The same Perfetto trace |
+| `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and same-domain Group barrier rounds. | The same Perfetto trace |
 
 For example, run the cross-core exchange with all three enabled.
 
 ```sh
 python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.py \
-    --platform wsesim --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
+    --platform wsesim --manual include --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
 ```
 
 Memory and Sync use the AArch64 DynamoRIO SDK. Set `DYNAMORIO_ROOT` to the installed SDK or put its
@@ -208,6 +219,11 @@ for the last participant from time taken to resume after release. At level 3,
 the additional PE detail track shows individual checks and blocking waits.
 
 Startup and shutdown diagnostics remain available in `wse_events.jsonl`.
+The simulator records the monotonic time when it starts the PEs as
+`pe_start_ns` in that file, `calendar.json` and `chip_swimlane_records.json`.
+When local submissions share a capture directory, each retained PE recording
+has its own filename. The merged trace lists each filename and start time in
+`metadata.recordings`. Two recordings can have the same start time.
 
 ## Implementation boundary
 

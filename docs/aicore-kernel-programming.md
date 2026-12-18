@@ -160,8 +160,9 @@ cooperative polling or deferred completion for waits that require cancellation.
 For A2/A3 TMR ChipWorkers directly managed by the same local L3 Worker, a
 failed task requests cancellation of the other active tasks in that L3 run.
 The parent checks each mailbox entry's identity before publishing the request.
-The native wait forwards it with the invocation epoch; AICPU periodically
-checks it even while scheduling makes progress. An old epoch is ignored.
+The native wait sets the cancellation flag in the active invocation's private
+result storage. AICPU polls it even while scheduling makes progress. After a
+cancellation attempt the runner discards the storage at last use.
 The peer reports runtime error 108 (`SIMPLER_ERROR_PEER_RUN_FAILED`) unless
 an earlier local error already owns the primary result. This is a runtime
 status, not an additional value accepted by `report_kernel_error`.
@@ -233,13 +234,16 @@ Calling `get_async_ctx` without enabling deferred completion reports
 
 ### External ordering constraints on A5 HBG
 
-Ordinary tasks that depend on ordering outside the local DAG (for example,
-publishing or synchronously polling a remote signal) must use
-`args.launch_spec.set_phase_anchor(true)`. The Host preserves their submitted
-position relative to Graph invocations in cold and trained calendars.
-This attribute is independent of deferred completion and does not order
-tasks within the same phase; express local dependencies using DAG edges.
-Tasks recorded inside a Graph already remain inside that invocation.
+Set `args.launch_spec.set_phase_anchor(true)` on tasks that publish or wait
+for a remote signal, including tasks recorded inside a Graph. Mark both ends
+when the local DAG cannot express their ordering. In a phase with an anchor,
+the planner keeps partial barriers justified by DAG dependencies and skips
+optional waits between independent branches. This includes collecting Cube
+returns across Vector lanes and aligning a Cube exit with an unrelated MIX.
+For ordinary tasks the anchor also preserves submission order relative to
+Graph invocations in cold and trained calendars. Use DAG edges for local
+dependencies. A synchronous task can need an anchor even when `may_defer`
+is false.
 
 ### Logical vs physical block_dim
 
@@ -404,27 +408,31 @@ the lane split explicitly with `setEntryOffset` computed inline from
 ## 4. The AICore loader runs a linked `.text`
 
 simpler loads a kernel by copying the **literal `.text` section bytes** and
-jumping to offset 0. To make those bytes self-contained,
-[`KernelCompiler.compile_incore`](../simpler_setup/kernel_compiler.py) links
-each compiled object with `ld.lld` (`-e kernel_entry`) before
-[`elf_parser.extract_text_section`](../simpler_setup/elf_parser.py) takes the
-payload. Linking is what:
+jumping to offset 0. On A2/A3 and A5,
+[`KernelCompiler.compile_incore`](../simpler_setup/kernel_compiler.py) uses
+`-ffunction-sections` to give `kernel_entry` its own input section. It passes
+`-e kernel_entry` to `ld.lld` to set the ELF entry address. A linker script
+places `.text.kernel_entry` before the remaining code in the output `.text`.
+Symbol ordering alone can leave other code ahead of the entry in large images.
 
-- applies ELF relocations (`.rela.text`), and
-- folds out-of-line template instantiations (`.text._Z*` COMDAT groups) into
-  the single output `.text`.
+The linker applies ELF relocations (`.rela.text`) and folds out-of-line
+template instantiations (`.text._Z*` COMDAT groups) into the same `.text`.
+Changing `--image-base` leaves the position-independent `.text` bytes
+unchanged. The device load address must still satisfy the section's
+`sh_addralign` and the loader's minimum alignment of 16 bytes.
 
-The linked image is position-independent — `--image-base` does not change the
-emitted `.text` — so the loader can place it anywhere.
+[`extract_text_section`](../simpler_setup/elf_parser.py) rejects these
+sections by type and name, so custom section names can escape the checks.
 
-`extract_text_section` still refuses an image that carries either, and also one
-whose `kernel_entry` is not at the start of `.text` (the loader would enter the
-wrong function). Reaching one of those now means the **link** left the image
-incomplete — an undefined symbol kept as a relocation, or out-of-line code the
-linker placed ahead of the entry point — not that a kernel merely needs
-inlining. The alternative, loading a binary whose `BL`/`B` targets are left as
-`imm26 = 0`, branches to garbage on device: CANN 507018 watchdog timeouts or
-silently-wrong partial output (issue #900, PR #830 / issue #831).
+- `SHT_PROGBITS` sections named `.text.*`
+- `SHT_RELA` sections whose names start with `.rela.text`
+- Nonempty `SHT_PROGBITS` sections with `SHF_ALLOC` named `.rodata` or `.rodata.*`
+
+When the ELF symbol table contains `kernel_entry`, the parser also checks
+that it belongs to `.text` and points to its first byte. An offset entry
+would send the loader to the wrong function. Unresolved `BL`/`B` instructions with
+`imm26 = 0` can cause CANN 507018 watchdog timeouts or silently incorrect
+partial output (issue #900, PR #830 / issue #831).
 
 What linking does and does not rescue:
 

@@ -39,7 +39,7 @@ def _check_stored_plan(events, read_rc, text):
     if read_rc == 0:
         assert kinds == ["MISS", "REUSE", "STORE", "HIT"], events
     else:
-        assert f"sample epoch readback failed: {read_rc}" in text
+        assert f"sample completion readback failed: {read_rc}" in text
         assert kinds.count("STORE") == 1 and kinds[-1] == "HIT", events
         assert "MISS" in kinds[2 : kinds.index("STORE")], events
     assert next(plan for kind, plan, _ in events if kind == "STORE") == events[-1][1]
@@ -70,7 +70,11 @@ def _check(device, output, mode):
             a.fill_(2)
             b.fill_(3)
 
-            def run(args=frame["args"], config=None):
+            def run(args=frame["args"], config=None, *, outer_hash=0):
+                if config is None:
+                    config = task_interface.CallConfig()
+                if config.outer_calendar_hash is None:
+                    config.outer_calendar_hash = outer_hash
                 result.fill_(-1)
                 ticket = worker.submit(handle, args, config, caller_stream=stream.npu_stream)
                 stream.synchronize()
@@ -90,7 +94,7 @@ def _check(device, output, mode):
                 graph_output = torch.empty_like(a)
                 torch.add(a, b, out=graph_output)
                 stream.synchronize()
-            ctypes.CDLL(None).gate_calendar_epoch_read(notify, gate)
+            ctypes.CDLL(None).gate_calendar_completion_read(notify, gate)
             run()
             assert select.select([entered], [], [], 5)[0], "cold sample was never read"
             assert os.read(entered, 1) == b"E"
@@ -104,29 +108,30 @@ def _check(device, output, mode):
             if mode == "diagnostic":
                 other = example["_frame_args"](frame["buffers"], (1, *example["SHAPE"]))
                 config = task_interface.CallConfig()
+                config.outer_calendar_hash = 1
                 config.enable_chip_swimlane = 2
                 config.output_prefix = str(output.parent / "diagnostic")
                 run(other, config)
                 # Observe STORE while the first key's background read is still held.
                 seen = [e for e in cache_events() if e[2] != key]
                 assert [e[0] for e in seen] == ["MISS", "STORE"], seen
-                run(other)
+                run(other, outer_hash=1)
                 hits = [e for e in cache_events() if e[0] == "HIT"]
                 assert hits == [("HIT", seen[1][1], seen[1][2])], hits
 
-            def release_epoch_read(token):
+            def release_completion_read(token):
                 os.write(release, token)
-                assert select.select([entered], [], [], 5)[0], "background epoch read did not finish"
+                assert select.select([entered], [], [], 5)[0], "background completion read did not finish"
                 return struct.unpack("i", os.read(entered, struct.calcsize("i")))[0]
 
             if mode in ("eager", "diagnostic"):
-                read_rc = release_epoch_read(b"R")
+                read_rc = release_completion_read(b"R")
                 assert read_rc == 0
             else:
                 with torch.npu.graph(graph, stream=stream, capture_error_mode="global"):
                     torch.add(a, b, out=graph_output)
-                    read_rc = release_epoch_read(b"F" if mode == "refused-read" else b"R")
-                print(f"global capture epoch read rc={read_rc}", flush=True)
+                    read_rc = release_completion_read(b"F" if mode == "refused-read" else b"R")
+                print(f"global capture completion read rc={read_rc}", flush=True)
                 if mode == "refused-read":
                     assert read_rc == -7778
                 a.fill_(4)

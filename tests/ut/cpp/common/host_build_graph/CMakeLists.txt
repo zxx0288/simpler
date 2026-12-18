@@ -60,8 +60,9 @@ endmacro()
 
 hbg_case(test_hbg_scope_mode.cpp)
 
-# Fault injection uses the ELF linker's pthread wrappers.
+# Fault injection uses ELF linker wrappers.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    hbg_case(test_hbg_heap_cache_allocation.cpp ORCH LINK_OPTIONS -Wl,--wrap=_Znwm)
     hbg_case(test_hbg_host_phase_failure.cpp
         SOURCES
             ${HBG_HOST_DIR}/host_phase_trace.cpp
@@ -70,6 +71,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LINK_OPTIONS -Wl,--wrap=pthread_key_create -Wl,--wrap=pthread_setspecific
         TIMEOUT 30)
 else()
+    simpler_ut_exclude_case(test_hbg_heap_cache_allocation.cpp)
     simpler_ut_exclude_case(test_hbg_host_phase_failure.cpp)
 endif()
 
@@ -254,6 +256,17 @@ hbg_cases(
     test_hbg_aicpu_graph_scheduling.cpp
     ARCHS a2a3 ORCH
     SOURCES ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp)
+
+# WSE shares the mandatory GraphSubmitOptions orchestration surface with A5.
+simpler_ut_includes(wse host_build_graph host _wse_hbg_orch_includes)
+simpler_ut_add_target(NAME test_wse_hbg_graph_submit_contract
+    ARCH wse RUNTIME host_build_graph TIER host
+    SOURCES
+        ${CMAKE_SOURCE_DIR}/a5/runtime/host_build_graph/test_hbg_graph_submit_contract.cpp
+        ${SIMPLER_SRC}/common/host_build_graph/host/orchestration/orch_binding.cpp
+        ${CMAKE_SOURCE_DIR}/support/assert_stubs.cpp
+    INCLUDES ${_wse_hbg_orch_includes}
+    SCOPE wse LABEL no_hardware)
 
 # WSE consumes the same recorded Graph flags through its Host parser.
 simpler_ut_add_target(NAME test_wse_hbg_graph_image_flags

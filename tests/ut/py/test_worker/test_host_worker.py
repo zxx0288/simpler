@@ -14,6 +14,7 @@ Each test verifies a distinct aspect of the L3 scheduling pipeline.
 """
 
 import _thread
+import contextlib
 import ctypes
 import dis
 import gc
@@ -26,6 +27,7 @@ import sys
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from typing import Any, Optional, cast
@@ -45,6 +47,7 @@ from simpler.callable_identity import (
 from simpler.task_interface import (
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_OFF_ERROR_MSG,
+    CallConfig,
     ChipCallable,
     CommMarkerCleanupError,
     DataType,
@@ -113,6 +116,7 @@ from ._harness import (
     ObservedCondition,
     chip_callable,
     fake_chip_l3,
+    install_fake_chip,
     requires_sim_binaries,
 )
 
@@ -190,20 +194,6 @@ class _ObservedLock:
         self._lock.release()
 
 
-def _roundtrip_py_callable_payload(target):
-    from simpler.worker import _load_py_callable_from_shm, _pack_py_callable_payload  # noqa: PLC0415
-
-    payload = _pack_py_callable_payload(target)
-    shm = SharedMemory(create=True, size=len(payload))
-    try:
-        assert shm.buf is not None
-        shm.buf[: len(payload)] = payload
-        return _load_py_callable_from_shm(shm.name)
-    finally:
-        shm.close()
-        shm.unlink()
-
-
 def _slot_for(worker: Worker, handle: CallableHandle) -> int:
     return worker._identity_registry[handle.digest].slot_id
 
@@ -224,16 +214,12 @@ def _chip_payload_shm(callable_obj: ChipCallable) -> SharedMemory:
     return shm
 
 
-def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
+@pytest.mark.parametrize("grant", [2, 0, 1024])
+def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch, grant):
     events: list[tuple] = []
-    published_depths: list[int] = []
-    published_frame_counts: list[int] = []
 
     class FakeChipWorker:
-        pipeline_depth = 2
-        # a2a3 stages a successor frame on the strength of its granted sets, so this
-        # route negotiates two frames without joining native launches.
-        supports_joined_native_launch = False
+        _run_slot_grant = grant
 
         def init(self, *args):
             events.append(("init", *args))
@@ -245,19 +231,15 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
         cw, *_args, chip_platform, chip_runtime, prepared=None, granted_sets=1, chip_rank=None, **_kwargs
     ):
         assert chip_rank is None
-        depth, frames, _spare = worker_mod._PIPELINE_LEASE_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE)
-        published_depths.append(depth)
-        published_frame_counts.append(granted_sets)
-        # The parent registers the endpoint from this word, so the count the loop's entry table is
-        # built to and the count published for the parent are the same number.
-        assert frames == granted_sets
+        assert worker_mod._CHIP_STARTUP_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE) == (granted_sets, 0)
+        assert granted_sets == grant
         events.append(("main_loop", cw, chip_platform, chip_runtime))
 
     monkeypatch.setattr(worker_mod, "_ChipWorker", FakeChipWorker)
     monkeypatch.setattr(worker_mod, "_run_chip_main_loop", fake_run_chip_main_loop)
 
     bins = SimpleNamespace(host_path="host.so", aicpu_path="aicpu.so", aicore_path="aicore.bin")
-    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
     try:
         assert shm.buf is not None
         worker_mod._chip_process_loop(
@@ -273,75 +255,49 @@ def test_chip_process_loop_inits_runs_and_finalizes(monkeypatch):
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
         )
+        if grant != 2:
+            assert worker_mod._mailbox_load_i32(_mailbox_addr(shm) + _OFF_STATE) == worker_mod._INIT_FAILED
+            assert f"invalid chip run-slot grant {grant}" in worker_mod._read_error_msg(shm.buf)
+            assert [event[0] for event in events] == ["init", "finalize"]
+            return
     finally:
         shm.close()
         shm.unlink()
 
-    # A chip child asked for no particular capacity passes zero through, which is what makes the
-    # grant the runtime's standing default rather than its published maximum.
+    # Without a measuring parent, zero selects the native bootstrap grant.
     assert events[0] == ("init", "host.so", "aicpu.so", "aicore.bin", "", 7, None, False, "", "", False, 0, False, 0)
     assert events[1][0] == "main_loop"
     assert events[1][2:] == ("a2a3", "tensormap_and_ringbuffer")
     assert events[2] == ("finalize",)
-    assert published_depths == [2]
-    assert published_frame_counts == [2]
 
 
-@pytest.mark.parametrize(
-    ("launch_depth", "configured"),
-    [
-        # The native entry is reached only above depth one, so the default route configures
-        # nothing on the ChipWorker.
-        (1, []),
-        # At depth two the child configures its own ChipWorker before init — the only place the
-        # request and the runtime's resolved capability meet.
-        (2, [2]),
-    ],
-)
-def test_chip_child_configures_its_launch_depth_through_the_native_entry(monkeypatch, launch_depth, configured):
-    """The launch budget reaches the ChipWorker; the grant the child publishes does not follow it.
-
-    ``ChipWorker.configure_launch_depth`` is the only configuration route below the public
-    Worker — it is bound for direct callers as well — so this covers both: the public route's
-    child arrives here, and a caller driving a ``ChipWorker`` itself reaches the same entry with
-    the same effect.
-
-    The grant is the second half, and the two rows are what make it a claim rather than a
-    coincidence. Whatever launch budget the child was started with, the sets it publishes are the
-    depth its ``ChipWorker`` resolved — a run-resource count, which request frames are separate
-    from and which the launch budget does not clip. A child that still derived its grant from the
-    launch budget would satisfy the configure half above and fail the publication below.
-    """
-    configured_depths: list[int] = []
-    published_depths: list[int] = []
-    published_sets: list[int] = []
+@pytest.mark.parametrize("measured", [False, True])
+def test_chip_child_publishes_native_grant_and_reporting_capability(monkeypatch, measured):
+    """Only the initialized backend can tell the parent whether it measures capacity."""
+    published_grants: list[int] = []
 
     class FakeChipWorker:
-        pipeline_depth = 2
-        supports_joined_native_launch = launch_depth > 1
+        _run_slot_grant = 2
+        automatic_admission = measured
+        has_fixed_memory_windows = True
 
-        def configure_launch_depth(self, depth: int) -> None:
-            configured_depths.append(int(depth))
-
-        def init(self, *_args):
-            pass
+        def init(self, *args):
+            assert args[12] == worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
 
         def finalize(self) -> None:
             pass
 
     def fake_run_chip_main_loop(cw, *_args, granted_sets=1, **_kwargs):
-        del cw
-        depth, sets, _spare = worker_mod._PIPELINE_LEASE_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE)
-        published_depths.append(depth)
-        published_sets.append(granted_sets)
-        # The loop is handed the same number the lease carries, so the parent and the child
-        # cannot disagree about how many sets exist.
-        assert sets == granted_sets
+        assert _kwargs["reports_admissible_sets"] is measured
+        grant, flags = worker_mod._CHIP_STARTUP_FMT.unpack_from(_args[0], worker_mod._OFF_PIPELINE_LEASE)
+        assert granted_sets == grant
+        assert flags == worker_mod._CHIP_FIXED_MEMORY_WINDOWS
+        published_grants.append(grant)
 
     monkeypatch.setattr(worker_mod, "_ChipWorker", FakeChipWorker)
     monkeypatch.setattr(worker_mod, "_run_chip_main_loop", fake_run_chip_main_loop)
 
-    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
     try:
         assert shm.buf is not None
         worker_mod._chip_process_loop(
@@ -356,18 +312,13 @@ def test_chip_child_configures_its_launch_depth_through_the_native_entry(monkeyp
             worker_mod.mint_owner_instance_id(),
             platform="a5",
             runtime="tensormap_and_ringbuffer",
-            launch_depth=launch_depth,
+            automatic_admission=True,
         )
     finally:
         shm.close()
         shm.unlink()
 
-    assert configured_depths == configured
-    assert published_depths == [FakeChipWorker.pipeline_depth]
-    assert published_sets == [FakeChipWorker.pipeline_depth], (
-        f"a child started at launch_depth={launch_depth} published {published_sets} run-resource sets rather "
-        f"than the {FakeChipWorker.pipeline_depth} its ChipWorker resolved"
-    )
+    assert published_grants == [FakeChipWorker._run_slot_grant]
 
 
 def _dummy_l2_domain(domain_id: int):
@@ -669,84 +620,6 @@ def test_teardown_chip_process_resources_ignores_released_and_keeps_each_step_on
     assert store.state is ProviderRegionStoreState.CLOSED
 
 
-@pytest.mark.parametrize("depth", [1, 2, 3, 8, 64, 1024])
-def test_a_chip_child_grants_the_depth_it_resolved(depth):
-    """The grant is the resolved depth, on every route.
-
-    It used to be conditional: a route that could not order one native submission behind another
-    was handed a single set however wide the request, because the count also stood for the task
-    frames a successor would occupy. Those are two separate numbers now — request frames are a
-    fixed pool that carries hand-offs, and this count sizes the run-state entries a run holds —
-    so joining and granting are no longer the same question, and nothing about the platform or
-    the runtime enters this answer.
-    """
-    assert worker_mod._local_run_resource_set_count(depth) == depth
-
-
-def test_a_grant_below_one_set_is_refused_rather_than_published():
-    """There is no such thing as a chip child that can hold no run at all."""
-    with pytest.raises(ValueError, match="at least one run-resource set"):
-        worker_mod._local_run_resource_set_count(0)
-
-
-@pytest.mark.parametrize("level", [1, 2])
-def test_launch_depth_is_refused_below_the_admission_fifo(level):
-    """The runs being ordered are a chip child's, and a Worker below the FIFO owns neither.
-
-    The public L2 Worker therefore cannot reach the capability through configuration at all: the
-    key is refused with an error rather than accepted and ignored, which is what keeps the native
-    ``ChipWorker.configure_launch_depth`` entry the only other way in.
-    """
-    with pytest.raises(ValueError, match="requires a level >= 3 Worker"):
-        worker_mod._validated_launch_depth({"launch_depth": 2}, level)
-
-
-def test_launch_depth_comes_from_each_workers_own_config():
-    """Nothing is inherited: a nested Worker's depth is read from its own config or defaults to one.
-
-    ``_init_level3`` passes the *forking* Worker's resolved depth to that Worker's own chip
-    children, and a next-level child is a separate ``Worker`` whose budgets come from its own
-    config — so an inner Worker left unconfigured keeps the serial path even under a parent that
-    asked for two.
-    """
-    assert worker_mod._validated_launch_depth({"launch_depth": 2}, 3) == 2
-    assert worker_mod._validated_launch_depth({}, 3) == 1
-    assert worker_mod._validated_launch_depth({"pipeline_depth": 2}, 4) == 1
-
-
-@pytest.mark.parametrize(
-    ("resource_counts", "depths"),
-    [
-        # Below one: no run-resource set at all to publish a dispatch into.
-        ([0], [2]),
-        # Above the sets that child granted, so the extra run has no resources behind it.
-        ([3], [2]),
-        # Above the grant this Worker's mailbox was created for, so the extra run has no
-        # run-state entry behind it.
-        ([worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST + 1], [worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST + 1]),
-        # One child's answer missing entirely.
-        ([2], [2, 2]),
-    ],
-)
-def test_a_chip_published_run_resource_count_the_parent_cannot_honour_fails_startup(resource_counts, depths):
-    """A granted-set count that does not reconcile is a startup error, not a quietly clamped one.
-
-    The parent sizes its run-state entry table from this number and admits exactly the runs it
-    covers, so a disagreement about how many sets exist is a dispatch published into an entry the
-    child never polls — which presents as a run that never completes rather than as an error.
-    Refusing at startup is what keeps that from being the symptom.
-    """
-    worker = Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a5", runtime="host_build_graph")
-    with pytest.raises(RuntimeError, match="invalid run-resource counts|resource grants for"):
-        worker._granted_chip_run_resource_sets(resource_counts, depths)
-
-
-def test_a_reconciled_chip_resource_grant_is_taken_as_published():
-    """Each child's own grant, in its own order: two children may resolve different depths."""
-    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0, platform="a5", runtime="host_build_graph")
-    assert worker._granted_chip_run_resource_sets([2, 1], [2, 2]) == [2, 1]
-
-
 def test_the_unobserved_completed_backlog_reads_zero_without_an_l2_chip_worker():
     """The backlog belongs to a bound L2 worker, so every other shape reports none.
 
@@ -783,31 +656,27 @@ def test_the_unobserved_completed_backlog_forwards_each_value_from_the_chip_work
     assert worker.unobserved_completed_run_high_water == 7
 
 
-@pytest.mark.parametrize(("automatic", "undersized"), [(False, False), (True, False), (False, True)])
-def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkeypatch, automatic, undersized):
+@pytest.mark.parametrize("onboard", [False, True])
+def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkeypatch, onboard):
     class FakeParentWorker:
         def __init__(self) -> None:
             self.configured_depths: list[int] = []
-            self.configured_pending_depths: list[int] = []
-            self.configured_launch_depths: list[int] = []
             self.next_level_calls: list[tuple[int, int, int, int]] = []
             self.initialized = False
 
-        def configure_pipeline_depth(self, depth: int, pending_depth: int = 0, launch_depth: int = 1) -> None:
-            # Three budgets: the negotiated native pipeline-slot depth, the
-            # logical admission cap that defaults to deriving from it, and how
-            # many of those runs may have device work launched at once.
+        def configure_pipeline_depth(self, depth: int) -> None:
             assert not self.initialized
             self.configured_depths.append(int(depth))
-            self.configured_pending_depths.append(int(pending_depth))
-            self.configured_launch_depths.append(int(launch_depth))
 
         def _map_mailbox(self, fd: int, extent: int) -> int:
             shm = next(shm for shm in worker._chip_shms if shm._fd == fd)
             assert _mailbox_extent(shm) == extent
             return _mailbox_addr(shm)
 
-        def add_next_level_worker(self, mailbox_addr: int, mailbox_bytes: int, pid: int, granted_sets: int) -> None:
+        def add_next_level_worker(
+            self, mailbox_addr: int, mailbox_bytes: int, pid: int, granted_sets: int, is_direct_chip: bool = False
+        ) -> None:
+            assert is_direct_chip is True
             self.next_level_calls.append((int(mailbox_addr), int(mailbox_bytes), int(pid), int(granted_sets)))
 
         def init(self) -> None:
@@ -816,24 +685,22 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         def get_orchestrator(self):
             return object()
 
-    depth_options: dict[str, Any] = {} if automatic else {"pipeline_depth": 2}
     worker = Worker(
         level=3,
         device_ids=[0, 1],
         num_sub_workers=0,
-        platform="a2a3",
+        platform="a2a3" if onboard else "a2a3sim",
         runtime="host_build_graph",
         device_ips=None,
-        **depth_options,
+        l2_transport="mailbox",
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
-    depths = (directory, directory) if automatic else ((2, 1) if undersized else (2, 2))
-    grants = (4, 3) if automatic else (2, 1)
+    grants = (4, 3) if onboard else (2, 1)
     # _init_hierarchical resolves this before creating mailboxes; this fixture
     # enters _start_hierarchical directly after replacing those resources.
-    worker._mailbox_granted_sets = worker._requested_chip_pipeline_depth()
+    worker._mailbox_granted_sets = worker._chip_directory_size()
     worker._chip_shms = [
-        SharedMemory(create=True, size=worker_mod.mailbox_size(directory if automatic else 2)) for _ in range(2)
+        SharedMemory(create=True, size=worker_mod.mailbox_size(directory if onboard else 2)) for _ in range(2)
     ]
     worker._l3_bins = "bins"
     fake_parent = FakeParentWorker()
@@ -845,12 +712,10 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
     def fake_await_children_ready(shms, _pids, kind: str, _deadline: float) -> None:
         if kind != "chip":
             return
-        # What the child publishes at INIT_READY: its resolved depth and the run-resource sets it
-        # granted. The parent takes the grant from here rather than deriving it, so a child that
-        # resolved one set is registered with one.
-        for shm, depth, granted_sets in zip(shms, depths, grants):
+        for index, (shm, grant) in enumerate(zip(shms, grants)):
             assert shm.buf is not None
-            worker_mod._PIPELINE_LEASE_FMT.pack_into(shm.buf, worker_mod._OFF_PIPELINE_LEASE, depth, granted_sets, 0)
+            flags = worker_mod._CHIP_FIXED_MEMORY_WINDOWS if index == 1 else 0
+            worker_mod._CHIP_STARTUP_FMT.pack_into(shm.buf, worker_mod._OFF_PIPELINE_LEASE, grant, flags)
 
     def fake_launch(*_args) -> int:
         startup_events.append(("launch",))
@@ -871,29 +736,20 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
     # and it is not the size that was asked for — macOS rounds a POSIX shm mapping up to a page.
     mapped_extents = [shm.buf.nbytes for shm in worker._chip_shms if shm.buf is not None]
     try:
-        if undersized:
-            with pytest.raises(RuntimeError, match="pipeline_depth"):
-                worker._start_hierarchical()
-            assert not fake_parent.initialized
-            assert not fake_parent.next_level_calls
-            return
         worker._start_hierarchical()
     finally:
         for shm in worker._chip_shms:
             shm.close()
             shm.unlink()
 
-    assert fake_parent.configured_depths == [3 if automatic else min(depths)]
-    assert fake_parent.configured_pending_depths == [0]
-    assert fake_parent.configured_launch_depths == [3 if automatic else 1]
+    assert worker._fixed_memory_chips == {1}
+    assert fake_parent.configured_depths == [min(grants)]
     assert [call[2:] for call in fake_parent.next_level_calls] == list(zip((12001, 12002), grants))
     # Each registration carries the extent of the region this process actually mapped, not the one
     # the grant it publishes would imply: the C++ side checks the second against the first, so a
     # child that granted two sets is still registered against the whole mapping.
     assert [call[1] for call in fake_parent.next_level_calls] == mapped_extents
-    assert all(
-        extent >= worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST) for extent in mapped_extents
-    )
+    assert all(extent >= worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS) for extent in mapped_extents)
     assert fake_parent.initialized
     assert startup_events[0] == ("log", 60, True)
     assert startup_events[1:] == [("launch",), ("launch",), ("writer",)]
@@ -913,8 +769,8 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
             self.sub_workers: list[int] = []
             self.configured = None
 
-        def configure_pipeline_depth(self, depth: int, pending_depth: int = 0, launch_depth: int = 1) -> None:
-            self.configured = (depth, pending_depth, launch_depth)
+        def configure_pipeline_depth(self, depth: int) -> None:
+            self.configured = depth
 
         def _map_mailbox(self, fd: int, extent: int) -> int:
             shm = next(shm for shm in worker._sub_shms if shm._fd == fd)
@@ -937,9 +793,7 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
         platform="a2a3",
         runtime="host_build_graph",
     )
-    worker._sub_shms = [
-        SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
-    ]
+    worker._sub_shms = [SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))]
     worker._worker = cast(Any, FakeParentWorker())
     worker._startup_deadline = time.monotonic() + 5.0
     startup_events: list[tuple] = []
@@ -968,7 +822,7 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
 
     assert worker._worker is not None
     assert worker._worker.initialized
-    assert worker._worker.configured == (worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST, 0, 1)
+    assert worker._worker.configured == worker_mod._BOOTSTRAP_SETS
     assert worker._worker.sub_workers == [13001]
     assert startup_events[0] == ("log", 60, True)
     assert startup_events[1:] == [("fork",), ("writer",)]
@@ -1017,6 +871,12 @@ class _FakeChipRun:
     @property
     def preparation_disposition(self):
         return SimpleNamespace(value=self._disposition)
+
+    def _prepare_front(self) -> None:
+        self.prepare_at_front = True
+        self._lane._launch_front()
+        if self.terminal and self.error is not None:
+            raise self.error
 
     def activate(self) -> None:
         self.activated = True
@@ -1114,7 +974,6 @@ class _FakeNativeRunImpl:
         token = SimpleNamespace(
             slot_id=slot,
             generation=int(generation),
-            run_epoch=slot + 1,
             accepted_addr=int(accepted_addr),
             accepted_value=int(accepted_value),
         )
@@ -1209,7 +1068,8 @@ class _FakeNativeRunImpl:
             run.error = run.error or RuntimeError("fake chip run lane is poisoned")
             self._finish(run)
             return
-        if not run.activated or run._launched or run.terminal:
+        prepare_front = getattr(run, "prepare_at_front", False)
+        if (not run.activated and not prepare_front) or run._launched or run.terminal:
             return
         if run.token is None:
             try:
@@ -1219,6 +1079,8 @@ class _FakeNativeRunImpl:
                 run.terminal = True
                 self._runs.remove(run)
                 return
+        if not run.activated:
+            return
         try:
             self._launch_native_run(run.token)
             run._launched = True
@@ -1337,9 +1199,6 @@ class _FakeTwoFrameChipWorker(_FakeNativeRunImpl):
     the two-frame native-run surface the loop drives.
     """
 
-    pipeline_depth = 2
-    launch_depth = 1
-
     def __init__(self, *, supports_concurrent_native_prepare: bool = False) -> None:
         super().__init__(supports_concurrent_native_prepare=supports_concurrent_native_prepare)
         self.malloc_called = threading.Event()
@@ -1371,6 +1230,7 @@ class _TwoFrameLoopHarness:
         self,
         *,
         supports_concurrent_native_prepare: bool = False,
+        reports_admissible_sets: bool = False,
         chip_runtime: str = "",
         chip_platform: str = "a2a3",
         owner_instance_id: Optional[bytes] = None,
@@ -1419,6 +1279,7 @@ class _TwoFrameLoopHarness:
                 "chip_rank": 0 if chip_platform == "a5" else None,
                 "chip_count": 1 if chip_platform == "a5" else 0,
                 "prepared": self.prepared,
+                "reports_admissible_sets": reports_admissible_sets,
                 "granted_sets": 2,
                 "provider_region_store": _chip_loop_provider_region_store(chip_platform=chip_platform),
             },
@@ -1450,11 +1311,15 @@ class _TwoFrameLoopHarness:
     def admissible_sets(self, index: int) -> int:
         return _mailbox_load_i32(self.mailbox_addr + self._entry_offset(index) + worker_mod._OFF_ENTRY_ADMISSIBLE_SETS)
 
+    def run_id(self, index: int) -> int:
+        return _mailbox_load_u64(self.mailbox_addr + self._entry_offset(index) + worker_mod._OFF_ENTRY_RUN_ID)
+
     def publish(  # noqa: PLR0913 -- the harness sets individual fields of the dispatched frame
         self,
         index: int,
         dispatch_id: int,
         *,
+        run_id: int = 5,
         state: int = worker_mod._TASK_READY,
         generation: int = 11,
         diagnostics: bool = False,
@@ -1480,7 +1345,7 @@ class _TwoFrameLoopHarness:
         entry = self.buf[entry_off : entry_off + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
         try:
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_PROTOCOL, worker_mod._TASK_PROTOCOL_VERSION)
-            struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, 5)
+            struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, run_id)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, index)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, generation)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_DISPATCH_ID, dispatch_id)
@@ -1502,10 +1367,10 @@ class _TwoFrameLoopHarness:
         try:
             frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = self.digest
             struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-            cfg_values = [0] * (8 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
-            cfg_values[1] = chip_swimlane
-            cfg_values[2] = core_swimlane
-            cfg_values[3] = int(diagnostics)
+            cfg_values = [0] * 11
+            cfg_values[0] = chip_swimlane
+            cfg_values[1] = core_swimlane
+            cfg_values[2] = int(diagnostics)
             output_prefix = b"/tmp/simpler-test" if diagnostics or chip_swimlane else b""
             worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, output_prefix)
             worker_mod._PIPELINE_LEASE_FMT.pack_into(frame, worker_mod._OFF_PIPELINE_LEASE, index, 0, generation)
@@ -1738,19 +1603,17 @@ def test_two_frame_publishes_launch_before_polling_immediate_completion():
         harness.close()
 
 
-def test_two_frame_publishes_no_capacity_figure_when_the_endpoint_does_not_measure_itself():
-    # Zero is the "no report" `Orchestrator::note_endpoint_capacity` reads, so an endpoint that
-    # was never asked to size itself has to leave it there. Republishing the grant it was given
-    # would fold a figure nothing measured into the admitted depth, and would make every
-    # completion read a capacity the endpoint does not maintain.
-    harness = _TwoFrameLoopHarness()
+@pytest.mark.parametrize("measured", [False, True])
+def test_two_frame_publishes_capacity_only_for_a_measuring_endpoint(measured):
+    harness = _TwoFrameLoopHarness(reports_admissible_sets=measured)
+    harness.cw._admissible_run_resource_sets = 1
     try:
         harness.cw.completed[0].set()
         harness.publish(0, 1)
         harness.start()
         harness.wait_state(0, worker_mod._TASK_DONE)
 
-        assert harness.admissible_sets(0) == 0
+        assert harness.admissible_sets(0) == (1 if measured else 0)
     finally:
         harness.close()
 
@@ -1811,6 +1674,28 @@ def test_two_frame_hbg_publishes_failure_instead_of_staged_when_prepare_fails():
         assert not harness.cw.prepared[0].is_set()
         assert not harness.cw.launched[0].is_set()
         assert _mailbox_load_i32(harness.accepted_addr(0)) == 0
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize("grant", [worker_mod._OFF_ENTRY_PREPARE_ORDERED, worker_mod._OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS])
+def test_staged_preparation_refusal_preserves_the_next_run(grant):
+    harness = _TwoFrameLoopHarness(chip_runtime="host_build_graph")
+    try:
+        harness.cw.prepare_errors[(0, 11)] = worker_mod.RunPreparationRefused("preparation refused")
+        harness.publish(0, 1, state=worker_mod._PREPARE_READY)
+        harness.start()
+        harness.wait_state(0, worker_mod._FRAME_STAGED)
+        _mailbox_store_i32(harness.mailbox_addr + harness._entry_offset(0) + grant, 1)
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+        assert not harness.cw.launched[0].is_set()
+        assert _mailbox_load_i32(harness.accepted_addr(0)) == 0
+        assert not harness.cw.admission_stopped
+
+        harness.cw.completed[1].set()
+        harness.publish(1, 2, run_id=6)
+        harness.wait_state(1, worker_mod._TASK_DONE)
+        assert harness.cw.launched[1].is_set()
     finally:
         harness.close()
 
@@ -1989,6 +1874,27 @@ def test_two_frame_hbg_lone_prepare_ready_stages_before_native_prepare():
         _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
         assert harness.cw.launched[0].wait(5.0)
         assert harness.cw.prepared[0].is_set()
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+
+def test_two_frame_active_prepare_ready_prepares_at_front_before_activation():
+    harness = _TwoFrameLoopHarness(
+        supports_concurrent_native_prepare=True,
+        chip_runtime="host_build_graph",
+    )
+    try:
+        harness.publish(0, 1, state=worker_mod._ACTIVE_PREPARE_READY)
+        harness.start()
+        harness.wait_state(0, worker_mod._FRAME_STAGED)
+        assert harness.preparation_disposition(0) == worker_mod._NATIVE_PREPARED
+        assert harness.cw.prepared[0].is_set()
+        assert not harness.cw.launched[0].is_set()
+
+        _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
+        assert harness.cw.launched[0].wait(5.0)
         harness.cw.completed[0].set()
         harness.wait_state(0, worker_mod._TASK_DONE)
     finally:
@@ -2237,6 +2143,72 @@ def test_ccu_validation_failure_rejects_remaining_frames_before_native_submit(
     harness.cw.prepare_ccu_run_set.assert_called_once()
     assert validate.call_count == int(not fail_prepare)
     submit.assert_not_called()
+
+
+@pytest.mark.parametrize("with_successor", [False, True], ids=["poisoned", "pending-successor"])
+def test_ccu_late_failure_fences_before_handback(ccu_run_frames, monkeypatch, with_successor):
+    harness = ccu_run_frames
+    cw = harness.cw
+    # Physical END retires the local missions before the strong observer reports the error.
+    monkeypatch.setattr(_FakeChipRun, "_execution_ended", property(lambda run: run.terminal))
+    fenced_at_failure = []
+    store = worker_mod._mailbox_store_i32
+
+    def observe_terminal(address, value):
+        if address == harness.state_addr(0) and value == worker_mod._TASK_FAILED:
+            fenced_at_failure.append(cw.admission_stopped)
+        store(address, value)
+
+    monkeypatch.setattr(worker_mod, "_mailbox_store_i32", observe_terminal)
+    retained_at_reclaim = []
+    if with_successor:
+        from simpler.ccu import ChipCcuRunSet
+
+        # The successor replaces the loop's local reference to the failed run.
+        # Track its finished binding without keeping it alive in the test.
+        finished_bindings = []
+        finish = ChipCcuRunSet.finish
+
+        def track_finish(binding):
+            finished_bindings.append(weakref.ref(binding))
+            return finish(binding)
+
+        def reclaim():
+            retained_at_reclaim.extend(ref() is not None for ref in finished_bindings)
+
+        monkeypatch.setattr(ChipCcuRunSet, "finish", track_finish)
+        cw.reclaim_stopped_ccu_owners = reclaim
+
+        # Report the error without poisoning the lane. No successor may even request CCU launch.
+        observe = _FakeChipRun._raise_if_failed
+
+        def late_failure(run):
+            if run.submission.slot_id == 0:
+                raise RuntimeError("late CCU execution error")
+            observe(run)
+
+        monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", late_failure)
+    else:
+        cw.finalize_errors[(0, 11)] = RuntimeError("native execution failed")
+
+    harness.publish(0, 1)
+    if with_successor:
+        harness.publish(1, 2)
+    harness.start()
+    assert cw.launched[0].wait(5)
+    if with_successor:
+        harness.wait_state(1, worker_mod._FRAME_STAGED)
+    cw.completed[0].set()
+    harness.wait_state(0, worker_mod._TASK_FAILED)
+    assert fenced_at_failure == [True]
+    if with_successor:
+        harness.wait_state(1, worker_mod._TASK_FAILED)
+        assert not cw.launched[1].is_set()
+        _mailbox_store_i32(harness.mailbox_addr + worker_mod._OFF_CCU_PEERS_STOPPED, 1)
+        harness.stop()
+        assert retained_at_reclaim == [True]
+    operations = [call.args[-1] for call in cw.control_ccu_run_set.call_args_list]
+    assert operations.count(1) == 1
 
 
 def test_ccu_execution_failure_defers_abort_until_peer_confirms_producers_stopped(ccu_run_frames):
@@ -3112,7 +3084,10 @@ class TestLifecycle:
 
             observed = {}
 
-            def fake_broadcast_py_control(worker_types, sub_cmd, *, digest=None, payload=None, strict=False):
+            def fake_broadcast_py_control(
+                worker_types, sub_cmd, *, digest=None, payload=None, selected=(), strict=False
+            ):
+                assert not selected
                 observed["worker_types"] = worker_types
                 observed["sub_cmd"] = sub_cmd
                 observed["digest"] = digest
@@ -3219,14 +3194,73 @@ class TestLifecycle:
             assert _slot_for(hw, handle) >= 0
 
     @requires_sim_binaries
-    def test_prepare_chip_callable_surfaces_chip_child_register_failure(self, monkeypatch):
-        # The broadcast reaches the chip child rather than terminating in the
-        # parent: a native register that raises on the child comes back to the
-        # caller as REGISTER_PARTIAL_FAILURE, and the handle is rolled back.
+    def test_prepare_chip_callable_surfaces_chip_child_register_failure_on_retry(self, monkeypatch):
         with fake_chip_l3(monkeypatch, register_error="injected chip register failure") as hw:
-            with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE"):
-                hw.register(chip_callable())
-            assert hw._callable_registry == {}
+            target = chip_callable()
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE") as exc:
+                    hw.register(target)
+                assert "injected chip register failure" in str(exc.value)
+                assert hw._callable_registry == {}
+
+    def test_l2_concurrent_callable_opt_out_propagates_native_failure(self, monkeypatch, tmp_path):
+        from simpler_setup.runtime_builder import RuntimeBinaries, RuntimeBuilder  # noqa: PLC0415
+
+        install_fake_chip(monkeypatch)
+        binaries = RuntimeBinaries(host_path=tmp_path / "host.so", aicpu_path=None, aicore_path=tmp_path / "core.so")
+        monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda _builder, _runtime: binaries)
+        worker = Worker(level=2, platform="a5sim", runtime="host_build_graph", device_id=0)
+        native_entered = threading.Event()
+        release_native = threading.Event()
+        second_progress = threading.Event()
+        target = chip_callable()
+        try:
+            worker.init()
+            chip = worker._chip_worker
+            assert chip is not None
+            native_register = chip.register_callable
+            transaction_lock = worker._callable_transaction_lock
+
+            def register_native(cid, registered_target):
+                if registered_target is target:
+                    return native_register(cid, registered_target)
+                native_entered.set()
+                assert release_native.wait(10)
+                raise RuntimeError("runtime does not support callable-level Calendar PGO opt-out")
+
+            def observe_transaction_lock(digest):
+                lock = transaction_lock(digest)
+                if native_entered.is_set():
+                    second_progress.set()
+                return lock
+
+            def register_again():
+                try:
+                    return worker.register(target, disable_pgo=True)
+                finally:
+                    second_progress.set()
+
+            monkeypatch.setattr(chip, "register_callable", register_native)
+            monkeypatch.setattr(worker, "_callable_transaction_lock", observe_transaction_lock)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                try:
+                    first = executor.submit(worker.register, target, disable_pgo=True)
+                    assert native_entered.wait(5)
+                    second = executor.submit(register_again)
+                    assert second_progress.wait(5)
+                finally:
+                    release_native.set()
+                for attempt in (first, second):
+                    with pytest.raises(RuntimeError, match="callable-level Calendar PGO opt-out"):
+                        attempt.result(timeout=5)
+
+            assert not worker._identity_registry
+            assert not worker._callable_registry
+            assert not worker._live_handles
+            handle = worker.register(target)
+            worker.unregister(handle)
+        finally:
+            worker.close()
 
     def test_prepare_chip_callable_at_cid_overflow_raises(self):
         # cid budget is enforced under the new dynamic-prepare path.
@@ -3418,14 +3452,40 @@ class TestLifecycle:
             (AddValue(7), 4, 11),
         ]
         for target, arg, expected in cases:
-            loaded = _roundtrip_py_callable_payload(target)
+            loaded = worker_mod._load_py_callable_from_payload(_pack_py_callable_payload(target))
             assert callable(loaded)
             assert loaded(arg) == expected
 
-    def test_python_unregister_child_failure_warns_pops_and_allows_reuse(self, capsys):
+    @pytest.mark.parametrize("raise_on_cleanup", [False, True])
+    def test_subworker_register_and_rollback_errors_report_declared_ids(self, raise_on_cleanup):
+        # With one compute child, slots 1 and 2 belong to SubWorkers 15 and 1.
+        hw = Worker(level=3, device_ids=[0], subworker_ids=[15, 1], l2_transport="mailbox")
+        hw._lifecycle = worker_mod._Lifecycle.READY
+        rolled_back = []
+
+        class FakeWorker:
+            def broadcast_control_all(self, worker_type, sub_cmd, payload, digest, *, timeout_s, workers):
+                assert sorted(workers) == [1, 2]
+                return [_FakeControlResult("SUB", 1, False, "register failed"), _FakeControlResult("SUB", 2)]
+
+            def control_digest_only(self, worker_type, worker_id, sub_cmd, digest, *, timeout_s):
+                rolled_back.append(worker_id)
+                if raise_on_cleanup:
+                    raise RuntimeError("rollback failed")
+                return _FakeControlResult("SUB", worker_id, False, "rollback failed")
+
+        hw._worker = FakeWorker()
+        with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE") as exc:
+            hw.register(lambda args: None, workers=[15, 1])
+        assert rolled_back == [2]
+        assert "SUB[15]: register failed" in str(exc.value)
+        assert "SUB[1]: rollback failed" in str(exc.value)
+
+    @pytest.mark.parametrize("pool, expected_id", [({"num_sub_workers": 1}, 0), ({"subworker_ids": [7]}, 7)])
+    def test_python_unregister_child_failure_warns_pops_and_allows_reuse(self, capsys, pool, expected_id):
         from simpler.worker import _CTRL_PY_REGISTER, _CTRL_PY_UNREGISTER  # noqa: PLC0415
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, **pool)
         handle = hw.register(lambda args: None)
         hw._lifecycle = worker_mod._Lifecycle.READY
         calls = []
@@ -3446,7 +3506,7 @@ class TestLifecycle:
 
         captured = capsys.readouterr()
         assert "Python children reported errors" in captured.err
-        assert "injected unregister failure" in captured.err
+        assert f"SUB[{expected_id}]: injected unregister failure" in captured.err
         assert slot not in hw._callable_registry
         assert slot not in hw._pending_unregister_cids
 
@@ -3892,7 +3952,7 @@ class TestLifecycle:
             hw.close()
 
     def test_broadcast_control_all_timeout_reports_failed_child(self):
-        shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+        shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
         dw = _Worker(3)
         try:
             assert shm.buf is not None
@@ -3916,7 +3976,7 @@ class TestLifecycle:
 
     def test_broadcast_control_all_selected_pool_routing(self):
         def make_mailbox():
-            shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+            shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
             assert shm.buf is not None
             _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
             return shm
@@ -4198,6 +4258,9 @@ class TestRunHandle:
                 events.append("close")
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def __init__(self):
                 self.failures_left = failures
 
@@ -4327,24 +4390,59 @@ class TestRunHandle:
     def test_unsettled_graph_cancellation_abandons_the_handle_before_close(self):
         worker, events = self._submission_failure_worker(failures=2)
         graph_error = ValueError("bad graph")
+        completion = []
 
         def bad_graph(*_args):
             raise graph_error
 
         with pytest.raises(ValueError) as excinfo:
-            worker._submit_l3_locked(bad_graph, None, cast(Any, object()))
+            worker._submit_locked(bad_graph, None, cast(Any, object()), completion_callback=completion.append)
 
         assert excinfo.value is graph_error
+        assert len(completion) == 1
+        assert isinstance(completion[0], worker_mod.RunReclamationUnconfirmed)
         assert events == ["begin", "scope_begin", "scope_end", "fail", "fail"]
         assert not worker._accepted_run_handles
         assert len(worker._abandoned_run_handles) == 1
         assert worker._abandoned_run_handles[0]._keepalive is not None
+        assert completion[0].__cause__ is worker._abandoned_run_handles[0]._error
         assert worker._ordered_cleanup_error is not None
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             worker._require_no_ordered_cleanup_failure("submit")
 
         worker.close()
         assert events[-1] == "close"
+        assert not worker._abandoned_run_handles
+
+    def test_mpi_route_loss_holds_host_pins_until_supervisor_exit(self):
+        worker, events = self._submission_failure_worker(failures=2)
+
+        def bad_graph(*_args):
+            raise ValueError("bad graph")
+
+        with pytest.raises(ValueError, match="bad graph"):
+            worker._submit_l3_locked(bad_graph, None, cast(Any, object()))
+
+        (handle,) = worker._abandoned_run_handles
+        view = memoryview(bytearray(1))
+        handle._resources.mpi_host_views[cast(Any, "input")] = view
+
+        def close(*, startup_abort):
+            assert not startup_abort and events[-1] == "close"
+            raise RuntimeError("unconfirmed route")
+
+        launch = SimpleNamespace(close=close, supervisor_exited=False)
+        worker._owned_mpi_launch = cast(Any, launch)
+        with pytest.raises(RuntimeError, match="unconfirmed route"):
+            worker.close()
+        assert view.nbytes == 1
+        assert handle in worker._abandoned_run_handles
+
+        launch.supervisor_exited = True
+        with pytest.raises(RuntimeError, match="unconfirmed route"):
+            worker.close()
+        with pytest.raises(ValueError, match="released memoryview"):
+            _ = view.nbytes
         assert not worker._abandoned_run_handles
 
     def test_unsettled_graph_cancellation_retains_host_mappings_until_tree_exit(self, monkeypatch):
@@ -4392,6 +4490,25 @@ class TestRunHandle:
         assert events.index("close_all:(1,)") < events.index("close") < events.index("release_host:1")
         assert events.index("release_host:1") < events.index("release_buffers")
 
+    def test_graph_cancellation_lost_ack_can_finalize_if_native_fence_is_terminal(self, monkeypatch):
+        worker, events = self._submission_failure_worker(failures=2)
+        graph_error = ValueError("bad graph")
+        completion = []
+        monkeypatch.setattr(worker._orch, "_run_done", lambda _run_id: True, raising=False)
+
+        def bad_graph(*_args):
+            raise graph_error
+
+        with pytest.raises(ValueError) as excinfo:
+            worker._submit_locked(bad_graph, None, cast(Any, object()), completion_callback=completion.append)
+
+        assert excinfo.value is graph_error
+        assert len(completion) == 1
+        assert not isinstance(completion[0], worker_mod.RunReclamationUnconfirmed)
+        assert events == ["begin", "scope_begin", "scope_end", "fail", "fail", "wait", "release"]
+        assert not worker._abandoned_run_handles
+        worker.close()
+
     def test_unsettled_graph_cancellation_publishes_through_a_cv_enter_interrupt(self):
         publication_interrupt = KeyboardInterrupt("cancellation publication")
         cancellation_error = RuntimeError("injected cancellation failure")
@@ -4424,6 +4541,9 @@ class TestRunHandle:
                 return None
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def __init__(self, lifecycle_cv):
                 self.lifecycle_cv = lifecycle_cv
                 self.cancellations = 0
@@ -4697,6 +4817,9 @@ class TestRunHandle:
                 native_closes.append("close")
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             complete = False
 
             def _wait_run_for(self, run_id, timeout):
@@ -5178,6 +5301,9 @@ class TestRunHandle:
                 released_refs.append("released")
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 assert run_id == 1
 
@@ -5236,6 +5362,9 @@ class TestRunHandle:
                 return super().__setattr__(name, value)
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _run_done(self, run_id):
                 assert run_id == 1
                 return False
@@ -5295,6 +5424,9 @@ class TestRunHandle:
                 return super().__setattr__(name, value)
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 native_waits.append(run_id)
 
@@ -5345,6 +5477,9 @@ class TestRunHandle:
                 return None
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 assert run_id == 1
 
@@ -5389,6 +5524,9 @@ class TestRunHandle:
         released_runs: list[int] = []
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run_for(self, run_id, timeout):
                 assert run_id == 1
                 native_waits.append(("timed", timeout))
@@ -5448,6 +5586,9 @@ class TestRunHandle:
                 raise cleanup_error
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 native_waits.append(run_id)
 
@@ -5583,6 +5724,9 @@ class TestRunHandle:
                     raise interrupt
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 assert run_id == 1
 
@@ -5821,6 +5965,9 @@ class TestRunHandle:
                 return _native_control_payload(self.released_regions, worker_id, payload)
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def __init__(self):
                 self.released_runs = []
 
@@ -5928,6 +6075,9 @@ class TestRunHandle:
                 return result
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _release_run(self, run_id):
                 raise AssertionError(f"ambiguous run {run_id} must stay owned until tree teardown")
 
@@ -6468,6 +6618,8 @@ class TestRunHandle:
                 if err is not None:
                     raise err
 
+        fences = []
+        worker._orch = cast(Any, SimpleNamespace(_set_comm_execution_fence=lambda *args: fences.append(args)))
         worker._worker = cast(Any, FakeControlWorker())
         handle = worker_mod.CommDomainHandle(
             name="marker-fail",
@@ -6502,6 +6654,7 @@ class TestRunHandle:
         worker_close = Worker(level=3, num_sub_workers=0)
         worker_close._config = {"platform": "a5"}
         worker_close._worker = cast(Any, FakeControlWorker())
+        worker_close._orch = worker._orch
         handle_close = worker_mod.CommDomainHandle(
             name="marker-fail-close",
             workers=(0, 1),
@@ -6521,6 +6674,53 @@ class TestRunHandle:
         assert isinstance(marker_err, worker_mod._DomainReleaseMarkerCleanupError)
         assert worker_close._cleanup_journal.drive_kinds({"domain-marker-cleanup"}) is None
         assert calls == {0: 2, 1: 2}
+        assert fences == [(7, False), (8, False)]
+
+    @pytest.mark.parametrize("outcome", ["reclaimed", "markers", "unconfirmed"])
+    def test_native_mpi_release_lost_reply_uses_published_outcome_without_replaying(self, outcome):
+        worker = Worker(level=3, num_sub_workers=0)
+        worker._mpi_direct_worker_ids = [0]
+        calls = []
+
+        def release(_comm, allocation, _size, _rank):
+            calls.append(allocation)
+            if outcome == "markers":
+                raise CommMarkerCleanupError("marker cleanup failed")
+            if outcome == "unconfirmed":
+                raise RuntimeError("backend failed")
+
+        def control(_worker_id, _command, payload, **_kwargs):
+            chip = SimpleNamespace(comm_release_domain_windows=release)
+            with contextlib.suppress(RuntimeError):
+                worker_mod._release_native_windows(chip, payload.decode(), 1)
+            raise RuntimeError("lost MPI reply")
+
+        worker._worker = cast(Any, SimpleNamespace(remote_domain_control=control))
+        handle = worker_mod.CommDomainHandle(
+            name="mpi-release",
+            workers=(0,),
+            contexts={},
+            allocation_id=7,
+            _domain_size=1,
+            _domain_ranks={0: 0},
+            _release_fn=lambda _released: None,
+        )
+        worker._live_domains[handle.name] = handle
+        if outcome == "reclaimed":
+            worker._free_domain_without_active_uses(handle)
+            worker._check_domain_allocation_admission()
+            assert worker._ordered_cleanup_error is None
+        elif outcome == "markers":
+            with pytest.raises(worker_mod._DomainReleaseMarkerCleanupError):
+                worker._free_domain_without_active_uses(handle)
+        else:
+            with pytest.raises(RuntimeError, match="lost MPI reply"):
+                worker._free_domain_without_active_uses(handle)
+            with pytest.raises(worker_mod._DomainAdmissionStopped):
+                worker._check_domain_allocation_admission()
+        assert handle.freed == (outcome != "unconfirmed")
+        worker._cleanup_journal.drive_kinds({"domain-retirement"})
+        assert calls == [7]
 
     def test_domain_release_mixed_marker_cleanup_and_unconfirmed_or_missing_reply_stays_unfreed(self):
         for case in ("unconfirmed", "missing_reply"):
@@ -7423,6 +7623,22 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         worker._worker = cast(Any, object())
         return worker
 
+    @staticmethod
+    def _domain_worker():
+        class FenceRecorder:
+            def __init__(self):
+                self.active_fences = set()
+
+            def _set_comm_execution_fence(self, allocation_id, active):
+                if active:
+                    self.active_fences.add(allocation_id)
+                else:
+                    self.active_fences.discard(allocation_id)
+
+        worker = TestUnreclaimedDeviceStateIsNeverSilent._worker()
+        worker._orch = cast(Any, FenceRecorder())
+        return worker
+
     @pytest.mark.parametrize("failed_rank_owns", [False, True])
     @pytest.mark.parametrize("members", [(0, 1, 2), (1, 2), (2, 1)])
     @pytest.mark.parametrize("unknown_reply", [False, True])
@@ -7434,7 +7650,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         A failed rank may retain an unpublished allocation for late import.
         A rank that failed before acquiring ownership has no cleanup debt.
         """
-        worker = self._worker()
+        worker = self._domain_worker()
         worker._config = {"device_ids": [0, 1, 2]}
         resources = worker_mod._RunResources()
         worker._building_run_resources = resources
@@ -7468,6 +7684,9 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
         handle = resources.live_domains["d"]
         assert handle.workers == owners
+        orch = worker._orch
+        assert orch is not None
+        assert orch.active_fences == {handle.allocation_id}
         assert handle.contexts == {}, "failed initialization must not publish usable contexts"
         assert worker._live_domains["d"] is handle
         assert resources.requires_ordered_cleanup, "a leaked window did not degrade the successor"
@@ -7481,7 +7700,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                 request_buf = request_shms[chip_idx].buf
                 assert request_buf is not None
                 release_headers[chip_idx] = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request_buf, 0)[:4]
-                mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST)))
+                mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS)))
                 encoded = request_shms[chip_idx].name.encode("utf-8")
                 mailbox[worker_mod._OFF_ARGS : worker_mod._OFF_ARGS + len(encoded)] = encoded
                 worker_mod._handle_ctrl_release_domain(cw, mailbox, base_comm_handle=1)
@@ -7489,6 +7708,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         monkeypatch.setattr(worker, "_dispatch_control_domain", capture_release)
         worker._release_domain_claimed(handle)
         assert not worker._comm_domain_alloc_errors
+        assert not orch.active_fences
         assert (worker._comm_domain_error is not None) is (unknown_reply and not failed_rank_owns)
 
         assert release_headers == {
@@ -7550,7 +7770,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                 return 0xC7, 0xB000, 64
 
             cw.comm_alloc_domain_windows = committed
-            mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST)))
+            mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS)))
             for offset, shm_name in (
                 (worker_mod._OFF_ARGS, request.name),
                 (worker_mod._OFF_ARGS + worker_mod._CTRL_SHM_NAME_BYTES, reply.name),
@@ -7594,7 +7814,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
             cw = cast(Any, SimpleNamespace())
             cw.comm_alloc_domain_windows = committed_then_failed
-            mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST)))
+            mailbox = memoryview(bytearray(worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS)))
             for offset, shm_name in (
                 (worker_mod._OFF_ARGS, request.name),
                 (worker_mod._OFF_ARGS + worker_mod._CTRL_SHM_NAME_BYTES, reply.name),
@@ -7613,7 +7833,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
     @pytest.mark.parametrize("acknowledged", [False, True])
     def test_a_fully_failed_domain_allocation_owes_nothing(self, monkeypatch, acknowledged):
-        worker = self._worker()
+        worker = self._domain_worker()
         worker._config = {"device_ids": [0, 1, 2]}
         resources = worker_mod._RunResources()
         worker._building_run_resources = resources
@@ -7638,6 +7858,9 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         assert "d" not in worker._live_domains
         assert not resources.requires_ordered_cleanup
         assert bool(worker._comm_domain_alloc_errors) is not acknowledged
+        orch = worker._orch
+        assert orch is not None
+        assert orch.active_fences == (set() if acknowledged else set(attempted))
         with pytest.raises(RuntimeError, match="no rank committed" if acknowledged else "admission stopped"):
             worker._allocate_domain(name="retry", workers=(0, 1, 2), window_size=64, buffers=[])
         assert len(attempted) == (2 if acknowledged else 1)
@@ -9483,7 +9706,7 @@ class TestChipMainLoopDigestRegister:
     def _build_mailbox():
         from simpler.worker import _IDLE, _OFF_STATE, _buffer_field_addr, _mailbox_store_i32  # noqa: PLC0415
 
-        shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+        shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
         buf = shm.buf
         assert buf is not None
         # Loop reads the state field via a raw address (atomic_int32 in C++),
@@ -9846,7 +10069,7 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     # while output_prefix itself stays a directory the host log setter accepts.
     (tmp_path / "rank0").write_text("")
 
-    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
+    shm = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._BOOTSTRAP_SETS))
     buf = shm.buf
     assert buf is not None
     mailbox_addr = _mailbox_addr(shm)
@@ -9881,8 +10104,8 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     try:
         frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = digest
         struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-        cfg_values = [0] * (8 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
-        cfg_values[1] = 4  # enable_chip_swimlane
+        cfg_values = [0] * 11
+        cfg_values[0] = 4  # enable_chip_swimlane
         worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, str(tmp_path).encode())
         worker_mod._PIPELINE_LEASE_FMT.pack_into(frame, worker_mod._OFF_PIPELINE_LEASE, 0, 0, 11)
         struct.pack_into("=Q", frame, worker_mod._OFF_FRAME_ENTRY_INDEX, 0)
@@ -10086,6 +10309,94 @@ def test_peer_cancel_before_activation_preserves_owner_proof(monkeypatch, prepar
         harness.close()
 
 
+@contextlib.contextmanager
+def _two_card_cohort_worker():
+    harnesses = (
+        _TwoFrameLoopHarness(supports_concurrent_native_prepare=True),
+        _TwoFrameLoopHarness(supports_concurrent_native_prepare=True),
+    )
+    native_worker = worker_mod._Worker(3, 1 << 20)
+    try:
+        for h in harnesses:
+            native_worker.add_next_level_worker(h.mailbox_addr, worker_mod.mailbox_size(2), -1, 2, True)
+            h.start()
+        native_worker.configure_pipeline_depth(2)
+        native_worker.init()
+        yield harnesses[0], harnesses[1], native_worker.get_orchestrator()
+    finally:
+        with contextlib.suppress(BaseException):
+            native_worker.close()
+        harnesses[1].close()
+        harnesses[0].close()
+
+
+def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkeypatch):
+    prepare_entered_1 = threading.Event()
+    release_prepare_1 = threading.Event()
+    staged0 = threading.Event()
+    terminals = ([], [])
+    store = worker_mod._mailbox_store_i32
+    entry_count = (worker_mod.mailbox_size(2) - worker_mod.MAILBOX_RUN_ENTRY_TABLE_OFFSET) // (
+        worker_mod.MAILBOX_RUN_ENTRY_STRIDE
+    )
+    try:
+        with _two_card_cohort_worker() as (harness0, harness1, native_orch):
+            orig_prepare_1 = harness1.cw._prepare
+
+            def gated_prepare_1(run):
+                prepare_entered_1.set()
+                assert release_prepare_1.wait(5.0)
+                orig_prepare_1(run)
+
+            monkeypatch.setattr(harness1.cw, "_prepare", gated_prepare_1)
+            entry_addrs = (
+                {harness0.state_addr(i) for i in range(entry_count)},
+                {harness1.state_addr(i) for i in range(entry_count)},
+            )
+
+            def observe_store(address, value):
+                if address in entry_addrs[0] and value == worker_mod._FRAME_STAGED:
+                    staged0.set()
+                for idx in (0, 1):
+                    if address in entry_addrs[idx] and value in (worker_mod._TASK_DONE, worker_mod._TASK_FAILED):
+                        terminals[idx].append(value)
+                store(address, value)
+
+            monkeypatch.setattr(worker_mod, "_mailbox_store_i32", observe_store)
+            run_id = native_orch._begin_run()
+            native_orch._scope_begin()
+            native_orch.submit_next_level_group(
+                harness0.digest, "CHIP_CALLABLE", "LOCAL_CHIP", [TaskArgs(), TaskArgs()], CallConfig(), [0, 1]
+            )
+            native_orch._scope_end()
+            native_orch._close_run_submission(run_id)
+            assert staged0.wait(5.0) and prepare_entered_1.wait(5.0)
+
+            native_orch._request_parent_cancel(run_id)
+            release_prepare_1.set()
+            with pytest.raises(RuntimeError):
+                assert native_orch._wait_run_for(run_id, 5.0)
+            native_orch._release_run(run_id)
+            assert not harness0.cw.launched[0].is_set() and not harness1.cw.launched[0].is_set()
+            assert terminals == ([worker_mod._TASK_FAILED], [worker_mod._TASK_FAILED])
+    finally:
+        release_prepare_1.set()
+
+
+def test_two_card_mailbox_open_callback_receives_worker0_reply_before_returning():
+    with _two_card_cohort_worker() as (harness0, harness1, native_orch):
+        run_id = native_orch._begin_run()
+        native_orch._scope_begin()
+        native_orch.submit_next_level(harness0.digest, "CHIP_CALLABLE", "LOCAL_CHIP", TaskArgs(), CallConfig(), 0)
+        assert harness0.cw.launched[0].wait(2.0), "worker 0 task did not launch before submission closed"
+        harness0.cw.completed[0].set()
+        native_orch._scope_end()
+        native_orch._close_run_submission(run_id)
+        assert native_orch._wait_run_for(run_id, 5.0)
+        native_orch._release_run(run_id)
+        assert not harness1.cw.launched[0].is_set()
+
+
 @pytest.fixture
 def peer_cancel_ccu_loop(monkeypatch):
     import simpler.ccu as ccu_mod
@@ -10185,3 +10496,17 @@ def test_peer_cancel_before_activation_discards_unstarted_ccu(monkeypatch, peer_
         reclaim.assert_called_once_with()
     else:
         reclaim.assert_not_called()
+
+
+def test_public_run_identity_capacity_is_a_read_only_directory_limit():
+    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0, platform="a2a3", runtime="host_build_graph")
+    # Querying directory capacity before init must not initialize devices or
+    # claim that this many execution slots have been granted.
+    assert worker.run_identity_capacity > 2
+    with pytest.raises(AttributeError):
+        worker.run_identity_capacity = 1
+
+
+def test_public_run_identity_capacity_matches_bootstrap_grant_on_sim():
+    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0, platform="a2a3sim", runtime="host_build_graph")
+    assert worker.run_identity_capacity == 2

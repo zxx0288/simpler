@@ -37,6 +37,9 @@ from .toolchain import (
 
 logger = logging.getLogger(__name__)
 _ascend_include_search_lock = threading.Lock()
+_INCORE_ENTRY = "kernel_entry"
+# LLD can place symbol-ordered sections in the middle of a large image.
+_INCORE_LINKER_SCRIPT = f"SECTIONS {{ .text : {{ *(.text.{_INCORE_ENTRY}) *(.text .text.*) }} }}\n"
 
 # Covers the part of the persistent scene-test cache key that nothing else
 # fingerprints: how ``scene_test.compile_chip_callable_spec`` assembles
@@ -340,12 +343,17 @@ class KernelCompiler:
             include_dirs.append(str(self.project_root / "src" / arch / "platform" / "include"))
         return include_dirs
 
-    def _incore_feature_defines(self) -> list[str]:
-        """PTO-ISA RDMA capability and backend for each onboard architecture."""
-        if self.platform in ("a2a3", "a5"):
-            backend = "IN_DIE" if self.platform == "a2a3" else "HNS_1825"
-            return ["-DPTO_RDMA_SUPPORTED", f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED"]
-        return []
+    def _hardware_incore_compile_flags(self, core_type: str) -> list[str]:
+        """Return the CCEC flags shared by hardware incore compilation and its cache key."""
+        assert self.ccec is not None, "ccec toolchain is only available for hardware platforms"
+        backend = "IN_DIE" if self.platform == "a2a3" else "HNS_1825"
+        return [
+            *self.ccec.get_compile_flags(core_type=core_type),
+            # The linker orders input sections, so kernel_entry needs its own section.
+            "-ffunction-sections",
+            "-DPTO_RDMA_SUPPORTED",
+            f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED",
+        ]
 
     @staticmethod
     def _pto_isa_include_dirs(pto_isa_root: str) -> list[str]:
@@ -465,6 +473,17 @@ class KernelCompiler:
     def _orchestration_compile_flags(self, toolchain: Union[GxxToolchain, Aarch64GxxToolchain]) -> list[str]:
         return [*toolchain.get_compile_flags(), *self._sanitizer_flags(toolchain)]
 
+    def _orchestration_runtime_compile_flags(
+        self, toolchain: Union[GxxToolchain, Aarch64GxxToolchain], runtime_name: str
+    ) -> list[str]:
+        flags = self._orchestration_compile_flags(toolchain)
+        if getattr(toolchain, "is_host", False) and runtime_name == "host_build_graph":
+            # Keep generated host_build_graph orchestration .so code compact for L1I/L2
+            # with -Os and -fvisibility-inlines-hidden; omit -DNDEBUG so debug_assert stays active.
+            flags = ["-Os" if flag == "-O3" else flag for flag in flags]
+            flags = [*flags, "-fvisibility-inlines-hidden"]
+        return flags
+
     @staticmethod
     def _orchestration_link_flags(toolchain: Union[GxxToolchain, Aarch64GxxToolchain]) -> list[str]:
         """Return the link flags every orchestration ``.so`` carries on this host.
@@ -490,7 +509,7 @@ class KernelCompiler:
             "logic": _artifact_logic_token(),
             "orchestration": {
                 "identity": _executable_cache_identity(orchestration.cxx_path),
-                "compile_flags": self._orchestration_compile_flags(orchestration),
+                "compile_flags": self._orchestration_runtime_compile_flags(orchestration, runtime_name),
                 "link_flags": self._orchestration_link_flags(orchestration),
             },
             "incore": {
@@ -507,10 +526,11 @@ class KernelCompiler:
         else:
             assert self.ccec is not None, "ccec toolchain is only available for hardware platforms"
             incore = self.ccec
-            flags = [*incore.get_compile_flags(core_type=core_type), *self._incore_feature_defines()]
+            flags = self._hardware_incore_compile_flags(core_type)
             linker = {
                 "identity": _executable_cache_identity(self.ccec.linker_path),
-                "flags": ["-e", "kernel_entry"],
+                "flags": ["-e", _INCORE_ENTRY],
+                "script": _INCORE_LINKER_SCRIPT,
             }
         wse_headers = {}
         if self.platform == "wsesim":
@@ -808,8 +828,7 @@ class KernelCompiler:
         )
 
         # Build command from toolchain
-        cmd = [self.ccec.cxx_path, *self.ccec.get_compile_flags(core_type=core_type)]
-        cmd += self._incore_feature_defines()
+        cmd = [self.ccec.cxx_path, *self._hardware_incore_compile_flags(core_type)]
         for include_dir in self._pto_isa_include_dirs(pto_isa_root):
             cmd.append(f"-I{compiler_visible_path(include_dir)}")
             cmd.append(f"-I{compiler_visible_path(os.path.join(include_dir, 'pto'))}")
@@ -862,18 +881,30 @@ class KernelCompiler:
         images, including linked jump tables with no remaining relocations.
         """
         assert self.ccec is not None, "incore linking is only available for hardware platforms"
-        linked_path = self._make_temp_path(
-            prefix=f"{os.path.basename(object_path)}.linked_", suffix=".elf", build_dir=build_dir
-        )
-        cmd = [self.ccec.linker_path, "-e", "kernel_entry", "-o", linked_path, object_path]
-        logger.debug(f"  Link command: {' '.join(cmd)}")
-        return self._compile_to_bytes(
-            cmd,
-            linked_path,
-            "Incore-link",
-            error_hint=f"ccec linker not found at {self.ccec.linker_path}",
-            delete_output=build_dir is None,
-        )
+        with tempfile.NamedTemporaryFile(suffix=".ld", dir=build_dir) as script:
+            script.write(_INCORE_LINKER_SCRIPT.encode())
+            script.flush()
+            linked_path = self._make_temp_path(
+                prefix=f"{os.path.basename(object_path)}.linked_", suffix=".elf", build_dir=build_dir
+            )
+            cmd = [
+                self.ccec.linker_path,
+                "-e",
+                _INCORE_ENTRY,
+                "-T",
+                script.name,
+                "-o",
+                linked_path,
+                object_path,
+            ]
+            logger.debug(f"  Link command: {' '.join(cmd)}")
+            return self._compile_to_bytes(
+                cmd,
+                linked_path,
+                "Incore-link",
+                error_hint=f"ccec linker not found at {self.ccec.linker_path}",
+                delete_output=build_dir is None,
+            )
 
     def compile_orchestration(
         self,
@@ -922,6 +953,7 @@ class KernelCompiler:
             extra_include_dirs=include_dirs,
             extra_sources=orch_sources or None,
             build_dir=build_dir,
+            runtime_name=runtime_name,
         )
 
     def _compile_orchestration_shared_lib(
@@ -931,6 +963,7 @@ class KernelCompiler:
         extra_include_dirs: Optional[list[str]] = None,
         extra_sources: Optional[list[str]] = None,
         build_dir: Optional[str] = None,
+        runtime_name: str = "",
     ) -> bytes:
         """Compile an orchestration function to a shared library (.so).
 
@@ -956,7 +989,7 @@ class KernelCompiler:
 
         cmd = [
             toolchain.cxx_path,
-            *self._orchestration_compile_flags(toolchain),
+            *self._orchestration_runtime_compile_flags(toolchain, runtime_name),
             *self._orchestration_link_flags(toolchain),
         ]
 

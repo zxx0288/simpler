@@ -164,12 +164,10 @@ log to tell them apart**:
    Fix: raise the ring. batch-1 needs just over 256 MB; batch-16 needs
    `ring_heap=4294967296`, `ring_task_window=131072`, `ring_dep_pool=131072`
    (heap, task-window, and dep-pool all scale with batch; the default
-   `task_window=16384` also overflows at batch-16). These are per-task values on
-   `CallConfig.runtime_env` — the runner has to pass them with the prefill call.
-   The `PTO2_RING_*` environment variables that used to carry them are no longer
-   read by simpler, and a stale export is silently ignored (simpler warns), so a
-   runner still exporting them runs on the 256 MB default and deadlocks exactly
-   as described above.
+   `task_window=16384` also overflows at batch-16). Pass these values in a
+   `RuntimeEnv` to `Worker.init(runtime_env=env)` before running prefill.
+   Simpler ignores `PTO2_RING_*` environment variables. Exporting those
+   variables alone leaves the heap at its 256 MB default.
 2. **Op-execute timeout** (slow/contended prefill): device log prints
    `HandleTaskTimeout ... timeOut:<N>` and kills `aicpu-sd`. The compiled
    defaults (`PLATFORM_OP_EXECUTE_TIMEOUT_US`=45 s,
@@ -319,10 +317,12 @@ python models/qwen3/14b/decode_fwd.py -p a2a3 -d $DEV --validate-fwd --fwd-layer
 python models/qwen3/14b/decode_fwd.py -p a2a3 -d $DEV --validate-fwd --fwd-layers 2 --max-seq --enable-chip-swimlane 4  # 1=AICore 2=+dispatch 3=+sched 4=+orch
 ```
 
-Both write `build_output/_jit_*/dfx_outputs/`: `deps.json`,
-`chip_swimlane_records.json`, and a ready-to-load **`merged_swimlane_*.json`**
-(Perfetto — drag into ui.perfetto.dev). Analyze from the simpler worktree
-(its `simpler_setup/tools` wins by cwd precedence):
+Under `build_output/_jit_*/dfx_outputs/`, select the matching call prefixes
+from both passes. `chip_swimlane_records.json` belongs to the timing pass's
+`recording_N/execution_M/` directory. For `deps.json`, use the graph pass's
+execution directory for TMR or its call prefix for HBG. The converter writes
+`merged_swimlane.json` beside the timing file by default. Run the analysis
+from the Simpler worktree so its `simpler_setup/tools` is used.
 
 ```bash
 $PY -m simpler_setup.tools.swimlane_converter RECORDS.json --deps-json DEPS.json [--overhead] -o swim.json

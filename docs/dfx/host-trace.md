@@ -153,6 +153,18 @@ One line per span, emitted on scope exit
 | `ts` `dur` | start + duration in ns. Maps 1:1 onto a Chrome-trace `"X"` event. For host spans `ts` is `CLOCK_MONOTONIC` (`steady_clock`), same-host cross-process comparable. For `clk=dev` device spans (see below) `ts` is instead a **device-clock** start offset on a per-invocation origin — comparable to the other device spans (so the orch∪sched window is recoverable), not the host clock, and **not comparable between invocations**; for that, see [Comparing device spans across runs](#comparing-device-spans-across-runs). |
 | `k=v ...` | optional per-span attributes (e.g. `ntensor=4`); a parser that doesn't recognize one ignores it. |
 
+Program Chip Swimlane saves the root `chip.run` span's `(pid, inv)` in
+`metadata.collection.host_invocation` when Host timing is enabled. This pair
+identifies the call even if a successor launches before the prior call's
+diagnostics reach disk. A Kernel replay has no new Host call. Each execution
+has its own `metadata.collection.execution_end.sequence` within the device
+execution service.
+
+A `chip.run.joined_launch` span belongs to the successor. Its `p_inv`
+attribute names the predecessor in the same process. Join the two roots by
+`(pid, p_inv)` and `(pid, inv)` respectively. A fresh prepare attempt has a
+new invocation even if the scheduler retries the same lease.
+
 `chip.run.runner_run.device_boundaries` is a Host-clock point carrying device
 counter readings in its attributes. New logs tag it `clk=host`; the parser also
 recognizes old logs that tagged this point `clk=dev` so its absolute Host `ts`
@@ -169,37 +181,43 @@ output sees the original text; a consumer reading the raw log does not.
 ```text
 chip.run                                      (= host_wall)
 ├─ chip.run.bind
-│  ├─ chip.run.bind.args        (ntensor=N: per-tensor retained-buffer slice + H2D)
-│  ├─ chip.run.bind.prebuilt    (TMR: prebuilt runtime-arena lookup/build + snapshot on a publication miss)
+│  ├─ chip.run.bind.args        (TMR: retained tensor slices and per-run argument bindings)
+│  ├─ chip.run.bind.prebuilt    (TMR: scratch binding and construction for new storage)
 │  └─ .{arena_build,static_arena,gm_heap,shared_mem,runtime_init,host_orch,
-│       graph_pack,arena_h2d,host_view_close}
+│       graph_pack,host_view_close}
 │           HBG host prepare-path segments, with SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1
+├─ chip.run.publish_image
+│  └─ chip.run.bind.image_stage (onboard HBG host snapshot, with the same flag)
 ├─ chip.run.stage_inputs        (this run's input bytes into the buffers its bind named)
-├─ chip.run.prepare_execution   (runner prepare: register tables, topology probe, Runtime H2D)
+├─ chip.run.prepare_execution   (runner prepare: register tables, topology probe, launch arguments)
 ├─ chip.run.runner_run          (device enqueue + completion drain)
 │  └─ chip.run.runner_run.device_wall      (whole on-NPU AICPU wall)
-│     └─ .{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}
+│     └─ .{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}
 │           TMR device-domain (clk=dev): AICPU subdivision of the on-NPU wall
 └─ chip.run.validate
 ```
 
-`chip.run.prepare_execution` brackets exactly one call — the platform runner's
-`prepare_execution`, entry to return, on every path including its early
-failures. Both runtimes emit it, and for TMR it is the only prepare-path span
-beyond `bind`'s two segments. **It is a sibling of `bind`, not a part of it**:
+`chip.run.prepare_execution` brackets the platform runner's
+`prepare_execution` call, including early failures. Both runtimes emit it
+at the same depth as `chip.run.bind` and `chip.run.publish_image`.
 
 | In the span | Not in the span |
 | ----------- | --------------- |
-| device init, the run-result region, the AICore register tables, the AICPU topology probe, the orchestration-SO resolve, and the synchronous H2D of the `Runtime` device image | *before it:* native-run admission, the prepared-successor compatibility probe, `attach_current_thread`, resource provisioning, `prepare_launch_shape`, `bind`, `stage_inputs` — *after it:* collector arming, the launch, the device run |
+| Device init, run-result storage, AICore register tables, the AICPU topology probe, orchestration-SO resolution, launch argument preparation and the initial H2D of worker handshake data when needed | Earlier steps include native-run admission, compatibility checks, thread attachment, resource provisioning, `prepare_launch_shape`, `bind`, `publish_image` and `stage_inputs`. Caller-owned snapshot upload, launch and device execution follow the span. |
 
-The span is host **wall clock**: it contains a blocking `rtMemcpy` and driver
-calls, so `dur` is elapsed time and not a measure of CPU work. The sim platform
-emits the same span, where it covers sim's own host-side prepare — simulated
-register blocks, the orchestration-SO resolve, sim AICPU setup — with no H2D and
-no driver call in it, so a sim duration is not comparable to an onboard one.
+`chip.run.prepare_execution` measures host **wall time**, including any blocking
+copies and driver calls. The sim platform emits the same span for simulated
+register blocks, orchestration-SO resolution and sim AICPU setup. Simulation
+omits H2D and driver calls, so compare durations within each platform.
+
+For onboard HBG, `chip.run.bind.image_stage` runs inside
+`chip.run.publish_image` and measures host staging. When an A5 caller-owned
+run uses a private snapshot, the upload and wait occur **after**
+`chip.run.prepare_execution` returns, still inside prepare. See
+[HBG bind phases](hbg-bind-phases.md) for the full-packet path and replay timing.
 
 The `device_wall` span exists for both runtimes. Its
-`.{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}`
+`.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}`
 children are TMR-only; HBG orchestration runs on the host and stamps none of
 those phases. All emitted device spans are tagged `clk=dev`. They are not host
 `steady_clock` spans: the AICPU stamps raw sys-counter cycles into a host-allocated buffer
@@ -278,9 +296,9 @@ including time the caller spends polling or doing other host work; blocking
 | Depth | Span names |
 | ----- | ---------- |
 | 0 | `chip.run` |
-| 1 | `chip.run.bind`, `chip.run.stage_inputs`, `chip.run.prepare_execution`, `chip.run.runner_run`, `chip.run.claim_release`, `chip.run.validate` |
+| 1 | `chip.run.bind`, `chip.run.publish_image`, `chip.run.stage_inputs`, `chip.run.prepare_execution`, `chip.run.runner_run`, `chip.run.claim_release`, `chip.run.validate` |
 | 2 | `chip.run.bind.args`, `chip.run.bind.prebuilt`, the other HBG `chip.run.bind.*` segments, `chip.run.runner_run.aicpu_launch` (onboard point), `chip.run.runner_run.device_wall` |
-| 3 | TMR phase spans `chip.run.runner_run.device_wall.{preamble,so_load,graph_build,config_validate,arena_wire,sm_reset,post_orch,orch,sched}` and optional `task_slot_*` spans |
+| 3 | TMR phase spans `chip.run.runner_run.device_wall.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}` and optional `task_slot_*` spans |
 
 ## Host scheduler spans
 
@@ -370,7 +388,7 @@ What the namespace guarantees, in both directions:
 | Guarantee | What holds |
 | --------- | ---------- |
 | **Visible in** | `--swimlane`, on the emitting pid/tid. This is the only view that renders external spans. |
-| **Excluded from** | the TPOT, rounds and `--tree` tables and `--trace-out`, all of which key on `(pid, inv)`. `inv` is our native run epoch and no public surface exposes it, so admitting external spans would collapse every one of them into a single forged invocation. |
+| **Excluded from** | the TPOT, rounds and `--tree` tables and `--trace-out`, all of which key on `(pid, inv)`. The Host logger assigns `inv` to a Simpler call. External spans have no such invocation ID. |
 | **Cannot affect** | lane naming, lane splitting, or dispatch-flow pairing. Our views infer those only from our own spans, so `role`, `slot_id`, `run_id` and `depth` on an external span carry whatever meaning its producer wants. |
 | **Process label** | a process that emitted only external spans is labelled `external producer <name> (pid=N)`, with no `simpler` prefix. A producer emitting into one of our processes — the common case for a caller of the public API — leaves that process labelled as ours. |
 
@@ -659,29 +677,35 @@ tree, and the root span already carries the identity that tells two runs apart.
 | -------- | --------- |
 | successor's preparation | `chip.run.bind` — its arena build + host orchestration |
 | predecessor's device work | `chip.run.runner_run` |
-| when a successor may launch | `chip.run.claim_release` |
+| exclusive launch order | `chip.run.claim_release` |
+| joined enqueue and device order | `chip.run.joined_launch` and `chip.run.runner_run.device_boundaries` |
 | which run each belongs to | root `chip.run` attrs, joined by `(pid, inv)` |
 
-Only `claim_release` was added for this: it wraps `release_native_run` inside
-finalize, the point a successor's launch becomes admissible, and no other span
-marks that boundary. `node.post_fence_retirement` covers the L3 orchestrator's
-`release_run` tail for the same reason.
+The Host interval `runner_run` starts at submission. For an exclusive
+launch, the predecessor must first enter `claim_release` at retirement or
+finalization. A joined launch can enqueue earlier because it places a wait on
+the predecessor's device boundary.
 
-The identity is `run_id / dispatch_id / run_epoch / slot_id / generation`. Each
-field means one thing: `run_id` and `dispatch_id` are zero on the direct-chip
-lane, which allocates neither, and `run_epoch` is a per-process monotonic counter
-that is always set — so it is what orders runs when the other two are absent.
-`NativeDispatchIdentity.sequence` makes that choice in the parser, where it is
-visible, rather than in the record.
+The root carries `run_id`, `dispatch_id`, `slot_id`, `generation` and the
+runner address `ctx`. The overlap check groups a worker's runs by `(pid, ctx)`.
+Scheduled runs use `dispatch_id` for FIFO order. Direct submission assigns a
+generation across slots under the lane mutex and emits a `chip.direct_submit`
+point with `ctx`, `slot_id` and `generation` before prepare. This point has
+`inv=0`. A caller-supplied slot generation alone cannot establish submission
+order. The check rejects missing or ambiguous direct submission evidence and
+mixed sources of order within a worker.
 
 ```bash
 python -m simpler_setup.tools.strace_timing path/to/log --assert-native-overlap
 ```
 
-Per adjacent run on one child process, the command requires `bind(N+1)` to
-**overlap** `runner_run(N)` — the intervals intersect — and `runner_run(N+1)` not
-to start before `claim_release(N)`. It exits nonzero on a missing identity, a
-missing span, or an ordering violation.
+For each adjacent pair, `bind(N+1)` must overlap `runner_run(N)`.
+For a joined launch the check matches the predecessor invocation, both slots
+and both dispatch IDs. It then compares the predecessor's `wo_end` with the
+successor's `aic_start` on the same device and counter frequency. Equal
+ticks are allowed at the clock's resolution. Missing or invalid readings
+and a start earlier than the predecessor's end fail the check. Without a
+join marker, `runner_run(N+1)` must start at or after `claim_release(N)`.
 
 Reading `bind` rather than the whole prepare is deliberate: `bind` sits inside
 prepare, so an overlap it reports is one the prepare certainly had. It stays
@@ -692,9 +716,8 @@ implication rather than strengthen it.
 
 `--require-hidden-prepare` adds the stronger claim that the preparation also
 *finishes* inside the predecessor's device window — fully hidden rather than
-merely concurrent. That is a statement about pipeline depth and it is sensitive
-to host scheduling, so it is opt-in and the scene test asserts only the overlap
-property.
+merely concurrent. This stronger check is sensitive to host scheduling,
+so it is opt-in and the scene test asserts only the overlap property.
 
 ### The scene test carries its own negative controls
 
@@ -729,9 +752,9 @@ configuration overlaps like any other. Host-orchestration phase records are
 held per pipeline slot and published to the resident collector at launch, so a
 level-4 run can overlap without resetting its predecessor's records.
 
-The Worker grants the run-resource depth and the backend reports its
-native preparation mode. Onboard runtimes declare no depth limit, and
-an unconfigured Worker gets the default depth of two. The simulator
+The Worker negotiates its run-resource grant with the backend. Capacity
+feedback determines how many runs it can admit within this grant.
+The backend separately reports its preparation mode. The simulator
 reports `PTO_NATIVE_PREPARE_UNAVAILABLE` (0). Onboard backends reporting
 `PTO_NATIVE_PREPARE_CONCURRENT` (1) require full borrow coverage of the
 predecessor's DEVICE spans for concurrent preparation. A5 HBG reports
