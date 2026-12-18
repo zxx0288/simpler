@@ -18096,15 +18096,17 @@ class Worker:
                         drain_deadline_expired = True
                         break
                     rotate = quantum is not None and bool(pending)
+                    if quantum is not None and pending:
+                        remaining = min(remaining, quantum)
                     try:
                         if isinstance(handle, PreparedSubmission) and handle._framework_claimed:
                             # One close operation observes stream debt only at
                             # the final Worker-owned observer, never once per
                             # claimed ticket before that pass.
-                            deadline = min(drain_deadline, now + quantum) if rotate else drain_deadline
+                            deadline = min(drain_deadline, now + remaining) if rotate else drain_deadline
                             handle._drain_framework_for_close(deadline)
                         else:
-                            handle.wait(min(remaining, quantum) if rotate else remaining)
+                            handle.wait(remaining)
                     except BaseException as exc:  # noqa: BLE001
                         if rotate and isinstance(exc, TimeoutError):
                             # Only retry an expired slice. A terminal TimeoutError
