@@ -18083,6 +18083,7 @@ class Worker:
                 # predecessor. A finite successor wait cannot finish a failed
                 # predecessor's deferred native cleanup. Give each direct run
                 # a turn, keeping the original deadline for the entire drain.
+                terminal_timeout = None
                 pending = deque(handles_to_drain)
                 quantum = None
                 if self.level == 2 and len(pending) > 1:
@@ -18122,6 +18123,10 @@ class Worker:
                                 deferred_run_interrupt = exc
                         elif result is None:
                             result = exc
+                            if isinstance(exc, TimeoutError) and self.level == 2:
+                                with handle._cv:
+                                    if handle._error is exc:
+                                        terminal_timeout = exc
                         if (
                             isinstance(handle, PreparedSubmission)
                             and handle._framework_claimed
@@ -18141,7 +18146,10 @@ class Worker:
                         # one fence undrained. Keep teardown retryable and the
                         # tree intact.
                         drain_complete = False
-                        if drain_deadline_expired and (result is None or isinstance(result, TimeoutError)):
+                        if drain_deadline_expired and terminal_timeout is not None:
+                            if hasattr(terminal_timeout, "add_note"):
+                                terminal_timeout.add_note("Worker.close(): cleanup budget exhausted; teardown deferred")
+                        elif drain_deadline_expired and (result is None or isinstance(result, TimeoutError)):
                             result = TimeoutError(
                                 "Worker.close(): run fence(s) still in flight after the cleanup budget "
                                 f"({_ROLLBACK_GRACEFUL_TIMEOUT_S}s); teardown deferred (worker stays CLOSED)"

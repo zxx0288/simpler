@@ -113,7 +113,8 @@ def test_close_drains_unwaited_l2_run_before_workspace_teardown(chip):
 
 
 @pytest.mark.parametrize("failure_type", [RuntimeError, TimeoutError])
-def test_close_revisits_successor_after_draining_its_failed_predecessor(chip, monkeypatch, failure_type):
+@pytest.mark.parametrize("expire_budget", [False, True])
+def test_close_revisits_successor_after_draining_its_failed_predecessor(chip, monkeypatch, failure_type, expire_budget):
     # Python run IDs can be allocated before another thread enters the native FIFO.
     successor = chip.worker.submit(chip.callable)
     predecessor = chip.worker.submit(chip.callable)
@@ -137,6 +138,8 @@ def test_close_revisits_successor_after_draining_its_failed_predecessor(chip, mo
     def wait_predecessor(timeout):
         visits.append("predecessor")
         wait_earlier(timeout)
+        if expire_budget:
+            now[0] += 1000.0
         raise failure_type("device error 507015")
 
     monkeypatch.setattr("simpler.worker._monotonic", lambda: now[0])
@@ -145,7 +148,12 @@ def test_close_revisits_successor_after_draining_its_failed_predecessor(chip, mo
     monkeypatch.setattr(earlier, "wait", wait_predecessor)
     with pytest.raises(failure_type, match="507015") as caught:
         chip.worker.close()
-    assert chip.worker._ordered_cleanup_error is caught.value
+    if expire_budget:
+        assert visits == ["successor", "predecessor"]
+        assert successor in chip.worker._accepted_run_handles
+        chip.worker.close()
+    else:
+        assert chip.worker._ordered_cleanup_error is caught.value
     assert visits == ["successor", "predecessor", "successor"]
     assert not chip.live and not chip.worker._accepted_run_handles
     assert chip.impl.finalized
