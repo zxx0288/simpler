@@ -873,3 +873,41 @@ def test_close_journal_retries_keep_selected_framework_error(transferred, monkey
     assert finalize_calls == 3
     assert chip.impl.finalized and chip.worker._close_completion._outcome.cleanup_complete
     assert state.observes == state.transfers == 1
+
+
+def test_mixed_close_rotates_framework_successor_before_failed_predecessor(transferred, monkeypatch):
+    chip, successor, native, state, _, _ = transferred
+    predecessor = chip.worker.submit(chip.callable, caller_stream=123)
+    earlier = chip.runs[-1]
+    native.submit()
+    now = [0.0]
+    visits = []
+    retire = native._retire_framework
+    wait = earlier.wait
+
+    class SuccessorFirst(set):
+        def __iter__(self):
+            return (h for h in (successor, predecessor) if h in self)
+
+    def retire_successor(block, timeout):
+        visits.append("successor")
+        if earlier in chip.live:
+            now[0] += timeout
+            return False
+        state.complete = True
+        return retire(block, timeout)
+
+    def fail_predecessor(timeout):
+        visits.append("predecessor")
+        wait(timeout)
+        raise RuntimeError("device error 507015")
+
+    monkeypatch.setattr(worker_module, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(chip.worker, "_accepted_run_handles", SuccessorFirst(chip.worker._accepted_run_handles))
+    monkeypatch.setattr(native, "_retire_framework", retire_successor)
+    monkeypatch.setattr(earlier, "wait", fail_predecessor)
+    with pytest.raises(RuntimeError, match="507015"):
+        chip.worker.close()
+    assert visits == ["successor", "predecessor", "successor"]
+    assert state.transfers == state.observes == 1
+    assert not chip.live and chip.impl.finalized

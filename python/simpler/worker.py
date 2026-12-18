@@ -18090,25 +18090,23 @@ class Worker:
                     quantum = (drain_deadline - _monotonic()) / (len(pending) + 1)
                 while pending:
                     handle = pending.popleft()
-                    remaining = drain_deadline - _monotonic()
+                    now = _monotonic()
+                    remaining = drain_deadline - now
                     if remaining <= 0:
                         drain_deadline_expired = True
                         break
+                    rotate = quantum is not None and bool(pending)
                     try:
                         if isinstance(handle, PreparedSubmission) and handle._framework_claimed:
                             # One close operation observes stream debt only at
                             # the final Worker-owned observer, never once per
                             # claimed ticket before that pass.
-                            handle._drain_framework_for_close(drain_deadline)
+                            deadline = min(drain_deadline, now + quantum) if rotate else drain_deadline
+                            handle._drain_framework_for_close(deadline)
                         else:
-                            handle.wait(min(remaining, quantum) if quantum is not None and pending else remaining)
+                            handle.wait(min(remaining, quantum) if rotate else remaining)
                     except BaseException as exc:  # noqa: BLE001
-                        if (
-                            quantum is not None
-                            and pending
-                            and isinstance(exc, TimeoutError)
-                            and not (isinstance(handle, PreparedSubmission) and handle._framework_claimed)
-                        ):
+                        if rotate and isinstance(exc, TimeoutError):
                             # Only retry an expired slice. A terminal TimeoutError
                             # is cached on the handle and must reach the caller.
                             with handle._cv:
